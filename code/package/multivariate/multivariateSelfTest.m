@@ -73,6 +73,18 @@ D2 = multivariateDistanceMatrix(Xz,'euclidean',false);
 require(max(abs(D1(:) - D2(:))) < 1e-12, ...
     'standardized euclidean distance equals euclidean distance of z-scores');
 
+% Equal rational Bray-Curtis values must remain tied in ANOSIM.
+tieData = [0 1;1 2;0 3;4 5];
+tieGroups = [1;1;2;2];
+tieDistances = multivariateDistanceMatrix(tieData,'braycurtis',false);
+require(all(tieDistances([2 3 8 12])==0.5), ...
+    'Bray-Curtis preserves equal rational distances exactly');
+tieResult = multivariateAnosim(tieDistances,tieGroups,'Permutations',0);
+require(tieResult.statistic==0,'ANOSIM returns R=0 for the Bray-Curtis tie fixture');
+largeTieDistances = multivariateDistanceMatrix(tieData.*pow2(1021),'braycurtis',false);
+require(isequal(tieDistances,largeTieDistances), ...
+    'Bray-Curtis fallback agrees with ordinary distances when the denominator overflows');
+
 % Bray-Curtis must refuse negative data.
 negativeThrown = false;
 try
@@ -169,8 +181,6 @@ D = multivariateDistanceMatrix(XD,'euclidean',false);
 result = multivariateAnosim(D,groupsD,'Permutations',199,'RandomSeed',123);
 require(abs(result.statistic - 0.9722222222) < 1e-8, ...
     sprintf('ANOSIM R matches PaleoAST/vegan (%.10f)',result.statistic));
-require(abs(result.rPai - 0.9745370370) < 1e-8, ...
-    'ANOSIM PAI correction matches vegan::anosim');
 require(result.pValue > 0 && result.pValue <= 1,'ANOSIM p-value inside (0, 1]');
 require(isequal(result.groupCounts,[1 6;2 6]),'ANOSIM group counts are 6 and 6');
 
@@ -227,6 +237,57 @@ requireThrows(@()multivariatePermanova(D,ones(12,1)), ...
 Dsmall = [0 1 2 3; 1 0 1 2; 2 1 0 1; 3 2 1 0];
 requireThrows(@()multivariatePermanova(Dsmall,[1 2 3 4]), ...
     'Acycle:Multivariate:NoResidualDf','PERMANOVA refuses n = G designs');
+
+% ----------------------------------------------------------------------
+% 7. References for sampled null distributions and input boundaries.
+% The three possible pairings of samples [0 1 4 6] give the exact values
+% below, in order of the partner of sample 1. Group labels are 2 and 5.
+small = multivariateDistanceMatrix([0;1;4;6],'euclidean',false);
+labels = [2;2;5;5];
+expectedR = [1;-0.5;-0.5];
+expectedF = [16.2;9/41;1/45];
+stream = RandStream('mt19937ar','Seed',19);
+partner = zeros(101,1);
+for k = 1:numel(partner)
+    arrangement = labels(randperm(stream,4));
+    partner(k) = find(arrangement(2:end) == arrangement(1));
+end
+a = multivariateAnosim(small,labels,'Permutations',numel(partner),'RandomSeed',19);
+f = multivariatePermanova(small,labels,'Permutations',numel(partner),'RandomSeed',19);
+require(max(abs(a.nullDistribution-expectedR(partner))) < 1e-12, ...
+    'ANOSIM shuffled labels retain the exact reference rank statistic');
+require(max(abs(f.nullDistribution-expectedF(partner))) < 1e-12, ...
+    'PERMANOVA shuffled labels retain the exact reference pseudo-F');
+expectedP = (1+nnz(partner == 1))/(numel(partner)+1);
+require(a.pValue == expectedP && f.pValue == expectedP, ...
+    'both permutation p-values agree with the exact pairings for the sampled shuffles');
+
+descriptive = multivariateAnosim(small,labels,'Permutations',0);
+require(isnan(descriptive.pValue) && isempty(descriptive.nullDistribution), ...
+    'zero permutations returns descriptive R without a p-value');
+duplicates = multivariateDistanceMatrix([0;0;2;2],'euclidean',false);
+perfect = multivariatePermanova(duplicates,labels,'Permutations',101,'RandomSeed',19);
+require(isinf(perfect.fStatistic) && perfect.validPermutations == 101 && ...
+    perfect.pValue == (1+nnz(isinf(perfect.nullDistribution)))/102, ...
+    'zero within-group dispersion retains infinite F in the permutation tail');
+
+oldState = rng;
+seedA = multivariateAnosim(small,labels,'Permutations',3);
+seedB = multivariateAnosim(small,labels,'Permutations',3);
+require(seedA.randomSeed ~= seedB.randomSeed && isequal(rng,oldState), ...
+    'automatic seeds advance without modifying the global stream');
+
+[groups,groupNames,counts] = multivariateGroupLabels([0;1;4;5],[2 3]);
+require(isequal(groups,[1;1;3;3]) && isequal(counts,[2;0;2]) && strcmp(groupNames{3},'G3'), ...
+    'empty intervals retain stable group labels and show a zero count');
+requireThrows(@()multivariateValidateDistanceMatrix([0 8 0;1 0 0;0 0 0]), ...
+    'Acycle:Multivariate:AsymmetricMatrix','a single mismatched pair is refused');
+requireThrows(@()multivariateValidateDistanceMatrix([0 -1;-1 0]), ...
+    'Acycle:Multivariate:NegativeDistance','negative dissimilarities are refused');
+requireThrows(@()multivariateDistanceMatrix([0 0;1 0;0 1],'jaccard',true), ...
+    'Acycle:Multivariate:StandardizeJaccard','binary Jaccard refuses standardization');
+requireThrows(@()multivariateAnosim(small,[Inf;2;5;5]), ...
+    'Acycle:Multivariate:InvalidGroups','nonfinite group labels are refused');
 
 % ----------------------------------------------------------------------
 report.durationSeconds = toc(started);

@@ -1,57 +1,85 @@
-function [pValue,nullValues,seedUsed] = ...
-        multivariatePermutationPvalue(observed,statisticFcn,nPermutations,randomSeed)
-%MULTIVARIATEPERMUTATIONPVALUE Monte Carlo permutation p-value.
-%   [P,NULL,SEED] = MULTIVARIATEPERMUTATIONPVALUE(OBSERVED,FCN,NPERM,SEED)
-%   calls FCN() NPERM times to build the null distribution and returns the
-%   one-sided p-value
-%
-%       p = (1 + #{null >= observed}) / (nValid + 1)
-%
-%   using the (1 + count) / (n + 1) form of Phipson & Smyth (2010), so the
-%   p-value is strictly positive even when no permutation reaches the
-%   observed statistic. Permutations returning non-finite statistics are
-%   excluded from both counts; an error is raised when no permutation is
-%   finite at all.
-%
-%   SEED: [] or empty draws a fresh integer seed from the global stream
-%   and reports it back in SEED so the run can be reproduced; a numeric
-%   seed is used directly. Mersenne Twister ('twister') is used in both
-%   cases, and the previous global generator state is restored on exit.
+function [pValue,nullValues,seedUsed,nValid] = ...
+        multivariatePermutationPvalue(observed,statisticFcn,nPermutations,randomSeed,progressFcn)
+%MULTIVARIATEPERMUTATIONPVALUE One-sided Monte Carlo p-value.
+%   STATISTICFCN receives a private RandStream. A zero-argument callback
+%   may also use MATLAB's global stream, which is restored after that call.
+%   NPERM = 0 returns descriptive results without generating permutations.
 
 if nargin < 3 || isempty(nPermutations)
     nPermutations = 999;
 end
-if ~isscalar(nPermutations) || nPermutations < 1 || nPermutations ~= round(nPermutations)
-    error('Acycle:Multivariate:InvalidPermutations', ...
-        'The number of permutations must be a positive integer.');
+if nargin < 4
+    randomSeed = [];
+end
+if nargin < 5
+    progressFcn = [];
+end
+validateattributes(nPermutations,{'numeric'}, ...
+    {'real','scalar','finite','integer','nonnegative'},mfilename,'Permutations');
+validateattributes(observed,{'numeric'},{'real','scalar','nonnan'},mfilename,'observed');
+if ~isempty(randomSeed)
+    validateattributes(randomSeed,{'numeric'}, ...
+        {'real','scalar','finite','integer','nonnegative','<=',2^32-1},mfilename,'RandomSeed');
 end
 
-oldGeneratorState = rng;
-restoreRng = onCleanup(@() rng(oldGeneratorState)); %#ok<NASGU>
+pValue = NaN;
+seedUsed = [];
+nValid = 0;
+nullValues = zeros(0,1);
+if nPermutations == 0
+    return
+end
+
 if isempty(randomSeed)
-    seedUsed = randi(2^31-1);
-    rng(seedUsed,'twister');
-elseif ~isscalar(randomSeed) || ~isnumeric(randomSeed) || randomSeed < 0 ...
-        || randomSeed ~= round(randomSeed)
-    error('Acycle:Multivariate:InvalidSeed', ...
-        'The random seed must be a non-negative integer (leave empty for a random seed).');
+    persistent seedStream
+    if isempty(seedStream)
+        seedStream = RandStream('mt19937ar','Seed','shuffle');
+    end
+    seedUsed = randi(seedStream,[0 2^32-1]);
 else
     seedUsed = double(randomSeed);
-    rng(seedUsed,'twister');
+end
+stream = RandStream('mt19937ar','Seed',seedUsed);
+try
+    expectsStream = nargin(statisticFcn) > 0;
+catch
+    expectsStream = false;
 end
 
 nullValues = nan(nPermutations,1);
-for m = 1:nPermutations
-    nullValues(m) = statisticFcn();
+updateEvery = max(1,ceil(nPermutations/100));
+for k = 1:nPermutations
+    if ~isempty(progressFcn) && mod(k-1,updateEvery) == 0
+        progressFcn((k-1)/nPermutations);
+    end
+    if expectsStream
+        nullValues(k) = statisticFcn(stream);
+    else
+        nullValues(k) = sampleLegacyStatistic(statisticFcn,stream);
+    end
+end
+if ~isempty(progressFcn)
+    progressFcn(1);
 end
 
-finite = isfinite(nullValues);
-nValid = sum(finite);
+% NaN is undefined. A valid infinite F represents positive between-group
+% separation with zero within-group dispersion and belongs in the tail.
+valid = ~isnan(nullValues);
+nValid = nnz(valid);
 if nValid == 0
-    error('Acycle:Multivariate:NullUndefined', ...
-        ['Every permutation produced an undefined statistic, so there ', ...
-         'is no null distribution to compare against.']);
+    error('Acycle:Multivariate:NullUndefined','Every permutation produced an undefined statistic.');
 end
-nGe = sum(nullValues(finite) >= observed);
-pValue = (1 + nGe) / (nValid + 1);
+threshold = observed;
+if isfinite(threshold)
+    threshold = threshold - sqrt(eps);
+end
+pValue = (1 + nnz(nullValues(valid) >= threshold))/(nValid+1);
+end
+
+
+function value = sampleLegacyStatistic(statisticFcn,stream)
+previous = RandStream.getGlobalStream;
+cleanup = onCleanup(@()RandStream.setGlobalStream(previous)); %#ok<NASGU>
+RandStream.setGlobalStream(stream);
+value = statisticFcn();
 end

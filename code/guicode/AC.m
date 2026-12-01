@@ -1382,6 +1382,10 @@ assignin('base','unit_type',handles.unit_type)
 
 % language
 handles.lang_choice = lang_choice;
+if lang_choice == 1
+    set(handles.menu_multivariate1,'Text','多变量');
+    set(handles.menu_mv_pcoa,'Text','主坐标分析 (PCoA)');
+end
 handles.lang_id = lang_id;
 handles.lang_var = lang_var;
 
@@ -9873,42 +9877,47 @@ function menu_mv_permanova_Callback(hObject, eventdata, handles)
 runMultivariateMenu(hObject,handles,'permanova')
 
 
-function runMultivariateMenu(hObject,handles,method)
-% Shared launcher for the Multivariate menu: stacks the selected
-% equal-length series (rows = samples, columns = series, the same
-% convention as Principal Component) and opens the analysis dialog.
-[contents,plot_selected,handles] = getMainListSelection(handles);
-if isempty(plot_selected)
-    warndlg({'No data selected.'; ...
-        'Select one or more equal-length series in the main window first.'}, ...
-        'Multivariate Analysis');
+function runMultivariateMenu(~,handles,method)
+[contents,selection,handles] = getMainListSelection(handles);
+chinese = handles.lang_choice == 1;
+titleText = 'Multivariate Analysis';
+selectMessage = 'Select a numeric table or aligned series in the main window.';
+if chinese
+    titleText = '多变量分析';
+    selectMessage = '请在主窗口选择一份多列数值表，或多份已对齐的序列。';
+end
+if isempty(selection)
+    warndlg(selectMessage,titleText);
     return
 end
 
-selectedNames = cell(1,numel(plot_selected));
-for k = 1:numel(plot_selected)
-    name_k = char(contents(plot_selected(k)));
-    name_k = strrep2(name_k,'<HTML><FONT color="blue">','</FONT></HTML>');
-    [~,~,ext_k] = fileparts(name_k);
-    if sum(strcmp(ext_k,handles.filetype)) == 0
-        warndlg(sprintf('Unsupported file type: "%s".',name_k),'Multivariate Analysis');
+selectedNames = cell(1,numel(selection));
+for k = 1:numel(selection)
+    name = strrep2(char(contents(selection(k))),'<HTML><FONT color="blue">','</FONT></HTML>');
+    [~,~,extension] = fileparts(name);
+    if ~any(strcmpi(extension,handles.filetype))
+        if chinese
+            message = sprintf('不支持的文件类型。%s',name);
+        else
+            message = sprintf('Unsupported file type. %s',name);
+        end
+        warndlg(message,titleText);
         return
     end
-    selectedNames{k} = name_k;
+    selectedNames{k} = name;
 end
 
-[dataMatrix,axisValues,seriesNames,baseName,loadError] = ...
-    multivariateLoadSelection(handles,selectedNames);
-if ~isempty(loadError)
-    warndlg(loadError,'Multivariate Analysis');
-    return
+try
+    [dataMatrix,axisValues,seriesNames,baseName,loadError,source] = ...
+        multivariateLoadSelection(handles,selectedNames);
+    if ~isempty(loadError)
+        warndlg(loadError,titleText);
+        return
+    end
+    multivariateGUI(handles,method,dataMatrix,axisValues,seriesNames,baseName,source);
+catch problem
+    warndlg(problem.message,titleText);
 end
-
-handles.dat_name = baseName;
-guidata(hObject,handles);
-
-multivariateGUI(handles,method,dataMatrix,axisValues,seriesNames,baseName);
-guidata(hObject,handles);
 
 
 % --------------------------------------------------------------------

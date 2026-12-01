@@ -1,24 +1,8 @@
-function [D,metricUsed] = multivariateDistanceMatrix(X,metric,standardize)
-%MULTIVARIATEDISTANCEMATRIX Pairwise distance matrix for multivariate data.
-%   D = MULTIVARIATEDISTANCEMATRIX(X,METRIC,STANDARDIZE) returns the full
-%   symmetric n-by-n distance matrix of the n-by-p data matrix X, where
-%   rows are samples (observations) and columns are variables (series).
-%
-%   METRIC selects the dissimilarity, case-insensitive:
-%       'euclidean'   d = sqrt(sum_k (x_ik - x_jk)^2)
-%       'manhattan'   d = sum_k |x_ik - x_jk|
-%       'braycurtis'  d = sum_k |x_ik - x_jk| / sum_k (x_ik + x_jk)
-%       'jaccard'     d = 1 - |A and B| / |A or B| on the non-zero sets
-%
-%   STANDARDIZE (logical) z-scores each column before the distance is
-%   computed, so variables measured in different units contribute
-%   comparable spread. Bray-Curtis and Jaccard ignore it by design at the
-%   call site; if requested anyway, Bray-Curtis is refused after
-%   standardization because z-scores are signed and Bray-Curtis requires
-%   non-negative abundances.
-%
-%   The implementation uses base MATLAB only (no Statistics or other
-%   toolboxes). Definitions follow scipy.spatial.distance / R vegan::vegdist.
+function [D,metricUsed] = multivariateDistanceMatrix(X,metric,standardize,progressFcn)
+%MULTIVARIATEDISTANCEMATRIX Symmetric distances between rows of X.
+%   Euclidean and Manhattan support column z-scores. Bray-Curtis uses
+%   nonnegative abundances. Jaccard uses binary presence (nonzero values).
+%   An optional progress callback receives a fraction between zero and one.
 
 if nargin < 2 || isempty(metric)
     metric = 'euclidean';
@@ -26,114 +10,89 @@ end
 if nargin < 3
     standardize = false;
 end
-if ~islogical(standardize)
-    standardize = logical(standardize);
+if nargin < 4
+    progressFcn = [];
 end
-
-X = double(X);
-if isempty(X) || size(X,1) < 2
+if ~isnumeric(X) || ~isreal(X) || ~ismatrix(X) || isempty(X) || size(X,1) < 2
     error('Acycle:Multivariate:TooFewSamples', ...
-        'The data matrix must contain at least 2 samples (rows).');
+        'Use a real numeric data matrix with at least two rows and one variable.');
 end
-if any(isnan(X(:))) || any(isinf(X(:)))
-    error('Acycle:Multivariate:NonFiniteData', ...
-        'The data matrix contains NaN or Inf values. Remove or interpolate them first.');
+X = double(X);
+if any(~isfinite(X),'all')
+    error('Acycle:Multivariate:NonFiniteData','Samples must have finite values in every variable.');
 end
+validateattributes(standardize,{'numeric','logical'},{'scalar','real','binary'});
+metricUsed = validatestring(lower(strrep(char(metric),'-','')), ...
+    {'euclidean','manhattan','braycurtis','jaccard'});
 
-metricUsed = validateAndNormalizeMetric(metric);
-
-if standardize && strcmp(metricUsed,'braycurtis')
-    error('Acycle:Multivariate:StandardizeBrayCurtis', ...
-        'Bray-Curtis requires raw non-negative abundances; do not standardize for this metric.');
+switch metricUsed
+    case 'braycurtis'
+        if standardize
+            error('Acycle:Multivariate:StandardizeBrayCurtis', ...
+                'Bray–Curtis uses raw nonnegative values. Turn off z-score standardization.');
+        end
+        if any(X < 0,'all')
+            error('Acycle:Multivariate:NegativeData','Bray–Curtis requires nonnegative values.');
+        end
+        if nnz(~any(X,2)) > 1
+            error('Acycle:Multivariate:UndefinedDistance', ...
+                'Bray–Curtis is undefined between two all-zero samples.');
+        end
+    case 'jaccard'
+        if standardize
+            error('Acycle:Multivariate:StandardizeJaccard', ...
+                'Binary Jaccard uses raw presence or absence. Turn off z-score standardization.');
+        end
+        X = X ~= 0;
 end
 
 if standardize
-    X = zscoreColumns(X);
+    spreads = std(X,0,1);
+    spreads(spreads == 0) = 1;
+    X = (X-mean(X,1))./spreads;
 end
 
 n = size(X,1);
 D = zeros(n,n);
-
-switch metricUsed
-    case 'euclidean'
-        for i = 1:n-1
-            differences = X(i+1:end,:) - X(i,:); %#ok<AGROW>
-            d = sqrt(sum(differences.^2,2));
-            D(i,i+1:end) = d;
-            D(i+1:end,i) = d;
-        end
-    case 'manhattan'
-        for i = 1:n-1
-            differences = abs(X(i+1:end,:) - X(i,:)); %#ok<AGROW>
-            d = sum(differences,2);
-            D(i,i+1:end) = d;
-            D(i+1:end,i) = d;
-        end
-    case 'braycurtis'
-        if any(X(:) < 0)
-            error('Acycle:Multivariate:NegativeData', ...
-                ['Bray-Curtis requires non-negative values (abundances, ', ...
-                 'percentages, counts). Negative values were found; use ', ...
-                 'Euclidean or Manhattan for signed data.']);
-        end
-        for i = 1:n-1
-            numerator = sum(abs(X(i+1:end,:) - X(i,:)),2);
-            denominator = sum(X(i+1:end,:) + X(i,:),2);
-            d = nan(size(numerator));
-            ok = denominator > 0;
-            d(ok) = numerator(ok) ./ denominator(ok);
-            D(i,i+1:end) = d;
-            D(i+1:end,i) = d;
-        end
-    case 'jaccard'
-        presence = X ~= 0;
-        for i = 1:n-1
-            shared = sum(presence(i+1:end,:) & presence(i,:),2);
-            either = sum(presence(i+1:end,:) | presence(i,:),2);
-            d = zeros(size(shared));
-            ok = either > 0;
-            d(ok) = 1 - shared(ok) ./ either(ok);
-            D(i,i+1:end) = d;
-            D(i+1:end,i) = d;
-        end
-    otherwise
-        % validateAndNormalizeMetric already rejected unknown metrics.
+updateEvery = max(1,ceil(n/100));
+for i = 1:n-1
+    if ~isempty(progressFcn) && mod(i-1,updateEvery) == 0
+        progressFcn((i-1)/(n-1));
+    end
+    next = X(i+1:end,:);
+    switch metricUsed
+        case 'euclidean'
+            d = vecnorm(next-X(i,:),2,2);
+        case 'manhattan'
+            d = sum(abs(next-X(i,:)),2);
+        case 'braycurtis'
+            reference = X(i,:);
+            difference = abs(next-reference);
+            total = sum(next+reference,2);
+            d = sum(difference,2)./total;
+            overflow = isinf(total);
+            if any(overflow)
+                % Binary scaling keeps very large sums finite without
+                % rescaling the ordinary pairs used for rank statistics.
+                large = next(overflow,:);
+                [~,exponent] = log2(max(max(large,[],2),max(reference)));
+                scale = pow2(-exponent);
+                d(overflow) = sum(difference(overflow,:).*scale,2)./ ...
+                    sum(large.*scale+reference.*scale,2);
+            end
+        case 'jaccard'
+            shared = sum(next & X(i,:),2);
+            either = sum(next | X(i,:),2);
+            d = (either-shared)./max(either,1);
+    end
+    if any(~isfinite(d))
+        error('Acycle:Multivariate:NonFiniteDistance', ...
+            'The distance calculation exceeded the numeric range. Rescale the input values.');
+    end
+    D(i,i+1:end) = d;
+    D(i+1:end,i) = d;
 end
-
-% All-zero sample pairs make Bray-Curtis undefined (0/0). Distance-based
-% methods below need a fully finite matrix, so surface the problem here
-% with an actionable message instead of failing later inside the
-% permutation loop.
-if any(isnan(D(:)))
-    error('Acycle:Multivariate:UndefinedDistance', ...
-        ['Bray-Curtis is undefined for pairs of all-zero samples ', ...
-         '(both abundances add up to zero). Remove empty samples or ', ...
-         'switch to a metric that handles zeros, e.g. Jaccard.']);
+if ~isempty(progressFcn)
+    progressFcn(1);
 end
-end
-
-
-function metricUsed = validateAndNormalizeMetric(metric)
-if isstring(metric)
-    metric = char(metric);
-end
-if ~ischar(metric)
-    error('Acycle:Multivariate:InvalidMetric', ...
-        'METRIC must be a character vector, e.g. ''euclidean''.');
-end
-metricUsed = lower(strtrim(metric));
-validMetrics = {'euclidean','manhattan','braycurtis','jaccard'};
-if ~any(strcmp(metricUsed,validMetrics))
-    error('Acycle:Multivariate:UnknownMetric', ...
-        'Unknown distance metric ''%s''. Valid metrics: %s.', ...
-        metric,strjoin(validMetrics,', '));
-end
-end
-
-
-function Z = zscoreColumns(X)
-mu = mean(X,1);
-sigma = std(X,0,1);
-sigma(~isfinite(sigma) | sigma == 0) = 1;
-Z = (X - mu) ./ sigma;
 end

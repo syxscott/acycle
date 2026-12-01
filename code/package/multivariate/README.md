@@ -1,103 +1,79 @@
-# Acycle Multivariate Package — PCoA / ANOSIM / PERMANOVA
+# Acycle Multivariate Analysis
 
-Distance-based multivariate analysis for Acycle, ported from **PaleoAST**
-(the Paleontological Advanced Statistical Toolkit, MIT licensed), where the
-implementations are cross-validated against R (`vegan::vegdist`,
-`vegan::anosim`, `vegan::adonis2`) and `scipy` in a live cross-validation
-test suite. The MATLAB kernels here reproduce the validated behavior,
-including Anderson's (2001) sums-of-squares denominators, Clarke's (1993)
-ANOSIM R with the `vegan` PAI correction, average-rank tie handling, and the
-(1 + count)/(n + 1) permutation p-value form of Phipson & Smyth (2010).
+The Multivariate menu contains distance-based PCoA ordination, ANOSIM and
+one-factor PERMANOVA. The numerical functions use base MATLAB. The
+implementation was originally ported from [PaleoAST](https://github.com/syxscott/PaleoAST).
 
-All numerical code uses base MATLAB only — no toolboxes are required.
+## Data and workflow
 
-## Analyses
+Select a numeric table in the Acycle file list. The first column contains
+depth or time and each remaining column is one variable. You can also
+select several files on the same coordinate grid. Files are sorted by
+coordinate before comparison, and missing measurement rows are excluded
+jointly after alignment. The importer accepts comma-, semicolon-, tab- and
+space-delimited text with an optional column-name row. Blank lines and
+comment lines are ignored. Use a decimal point for numeric values and an
+empty field, NaN, NA, or N/A for a missing measurement. A missing or infinite
+coordinate or a malformed record is reported with its source line number.
+Multiple files with different coordinates, or ambiguous duplicate
+coordinates, require alignment or interpolation first.
 
-| Method | Question it answers | Reference |
-|---|---|---|
-| **PCoA** (principal coordinate analysis) | Which axes best summarize the dissimilarities between samples? | Gower 1966 |
-| **ANOSIM** | Are between-group dissimilarities larger than within-group ones? (rank test, statistic R in [-1, 1]) | Clarke 1993 |
-| **PERMANOVA** | Do group centroids differ in multivariate space? (pseudo-F partition of sum of squares) | Anderson 2001 |
+- **PCoA Ordination** runs on opening with standardized Euclidean distance.
+  Change the distance or correction and select **Run** to recompute.
+  Optional depth/time boundaries color the ordination.
+- **ANOSIM** and **PERMANOVA** open with a boundary field. Enter ascending
+  coordinates such as 25 40, then select **Run**. A sample on a boundary
+  enters the higher interval. Empty intervals keep their original group
+  numbers and are shown with zero samples. The tests require two nonempty
+  groups and replication.
+- **Save results** creates a short, uniquely named folder beside the source
+  data. **Save as** lets you choose another folder. The bundle contains group
+  assignments, ordination coordinates and eigenvalues, a text report, a CSV
+  parameter table, a MATLAB figure, and a vector PDF. An Excel workbook is
+  added when the spreadsheet writer can create it. Permutation results are
+  included when computed. The distance matrix is included for runs of up
+  to 2,000 samples. The parameter table records this choice. A failed save
+  leaves existing result bundles intact.
 
-## Data model
+## Distances and scientific interpretation
 
-The dialog follows Acycle's Principal Component convention: **select two or
-more equal-length series** in the main window. Each series becomes one
-*variable* (column); each aligned row becomes one *sample* (a stratigraphic
-horizon). The first series' first column supplies the common depth/time axis.
-Series with unequal row counts are refused — interpolate to a common grid
-first (Math > Interpolation).
+Euclidean and Manhattan support column z-scores. Bray–Curtis requires
+raw nonnegative abundances and a pair of all-zero samples makes it
+undefined. Binary Jaccard uses raw presence or absence. Z-scores are
+disabled for Bray–Curtis and Jaccard. For PCoA, Lingoes correction can
+remove negative eigenvalues. Axis percentages use the sum of the positive
+spectrum, and the original negative-eigenvalue sum and correction are
+recorded.
 
-Groups are defined by **ascending boundaries on the depth/time axis**
-(e.g. `25 40` splits the record into G1 < 25 <= G2 < 40 <= G3). ANOSIM and
-PERMANOVA require at least two groups, at least one group with two or more
-samples, and (PERMANOVA) n > G. For PCoA the boundaries are optional and
-only color the ordination.
+The depth/time boundary workflow defaults to descriptive group statistics.
+Free label shuffles assume exchangeable samples. In an ordered, potentially
+autocorrelated series, the optional **Exploratory permutation p-value**
+should be interpreted accordingly. PERMANOVA can also reflect differences
+in within-group dispersion. Its reported pseudo-F and R-squared use the
+original distances. The PCoA correction applies to the companion plot only.
 
-## Distance metrics
+The window limits runs to 3,000 samples and also checks the product of
+the number of sample pairs and the requested permutations. This keeps the
+dense distance and ordination computation bounded. Longer data can be
+explicitly subset or resampled with Acycle before analysis. During distance
+construction and permutations, the progress dialog can cancel the analysis
+between batches. The eigensolver returns before a pending cancellation
+can be applied.
 
-- **Euclidean** — continuous proxies; pair with the "standardize (z-score)"
-  option when series have different units or magnitudes.
-- **Bray-Curtis** — non-negative abundance/compositional data; refuses
-  negative values and pairs of all-zero samples.
-- **Jaccard** — presence/absence (non-zero = present; magnitudes discarded).
-- **Manhattan** — absolute differences.
+## Programmatic use and tests
 
-## Caveats
+Run multivariateSelfTest in MATLAB. Its fixtures cover Euclidean distance
+reconstruction, non-Euclidean eigenvalues and Lingoes correction, average
+ranks, fixed-seed null distributions, degenerate designs and validation.
 
-Samples along a depth/time axis are serially autocorrelated, so permutation
-p-values should be treated as exploratory. The negative eigenvalue sum is
-reported for non-Euclidean metrics (Bray-Curtis, Jaccard); the `lingoes`
-correction shifts squared distances so the smallest eigenvalue becomes zero.
+    D = multivariateDistanceMatrix(data,'braycurtis',false);
+    groups = multivariateGroupLabels(axisValues,[4 8]);
+    descriptive = multivariatePermanova(D,groups,'Permutations',0);
+    ordination = multivariatePcoa(D,'Correction','lingoes');
+    % Use free permutations only with an appropriate sampling design.
+    test = multivariateAnosim(D,groups,'Permutations',999,'RandomSeed',42);
 
-## Files
-
-| File | Purpose |
-|---|---|
-| `multivariateGUI.m` | Single-file uifigure dialog (method, metric, groups, permutations, plots, export) |
-| `multivariateLoadSelection.m` | Loads and stacks the selected main-list series |
-| `multivariateDistanceMatrix.m` | Euclidean / Manhattan / Bray-Curtis / Jaccard matrices |
-| `multivariatePcoa.m` | Gower double centering, eigendecomposition, cmdscale/lingoes corrections |
-| `multivariateAnosim.m` | ANOSIM R + PAI correction + permutation test |
-| `multivariatePermanova.m` | Anderson (2001) pseudo-F + permutation test |
-| `multivariateGroupLabels.m` | Depth/time boundaries -> group labels |
-| `multivariatePermutationPvalue.m` | Shared permutation driver (Phipson & Smyth 2010) |
-| `multivariateTiedRank.m` | Average ranks with tie handling (toolbox-free `tiedrank`) |
-| `multivariateValidateDistanceMatrix.m` | Shared square/symmetric/finite matrix contract |
-| `multivariateSelfTest.m` | Deterministic numerical regression tests (`multivariateSelfTest`) |
-
-## Self test
-
-Run `multivariateSelfTest` in MATLAB. It checks the golden values listed
-above against scipy/R-validated constants, PCoA distance-reconstruction
-identities, the Lingoes eigenvalue shift, ANOSIM R = 1 for perfectly
-separated groups, SS_T = SS_B + SS_W, seed reproducibility of the
-permutation p-values, and the refusal paths for degenerate designs.
-
-## Programmatic use
-
-```matlab
-D = multivariateDistanceMatrix(data,'braycurtis',false);   % data: n-by-p
-groups = multivariateGroupLabels(axis,[4 8]);              % from depth/time
-result = multivariatePermanova(D,groups,'Permutations',999,'RandomSeed',42);
-disp(result.fStatistic), disp(result.pValue)
-
-result = multivariateAnosim(D,groups);
-result = multivariatePcoa(D,'Correction','lingoes');
-```
-
-## References
-
-- Gower, J.C., 1966. Some distance properties of latent root and vector
-  methods used in multivariate analysis. Biometrika 53, 325-338.
-- Clarke, K.R., 1993. Non-parametric multivariate analyses of changes in
-  community structure. Australian Journal of Ecology 18, 117-143.
-- Anderson, M.J., 2001. A new method for non-parametric multivariate
-  analysis of variance. Austral Ecology 26, 32-46.
-- Legendre, P., Fortin, M.-J., 1989. Spatial pattern and ecological
-  analysis. Vegetatio 80, 107-138.
-- Phipson, B., Smyth, G.K., 2010. Permutation p-values should never be zero:
-  calculating exact p-values when permutations are randomly drawn.
-  Statistical Applications in Genetics and Molecular Biology 9, Article 39.
-- Lingoes, J.C., 1971. An IBM 1130 program for Guttman-Lingoes smallest
-  space analysis. Behavioral Science 16, 85-90.
+The tests implement Clarke's ANOSIM R and Anderson's one-factor
+PERMANOVA. See [vegan ANOSIM](https://vegandevs.github.io/vegan/reference/anosim.html),
+[vegan PERMANOVA](https://vegandevs.github.io/vegan/reference/adonis.html),
+and the [vegan permutation designs](https://vegandevs.github.io/vegan/reference/permutations.html).

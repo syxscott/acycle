@@ -1,883 +1,601 @@
-function varargout = multivariateGUI(context,method,dataMatrix,axisValues,seriesNames,baseName)
-%MULTIVARIATEGUI Distance-based multivariate analysis for Acycle.
-%   MULTIVARIATEGUI(CONTEXT,METHOD,DATAMATRIX,AXISVALUES,SERIESNAMES,BASENAME)
-%   opens the PCoA / ANOSIM / PERMANOVA dialog.
-%
-%   CONTEXT is the main-window handles struct (used for the file-list
-%   refresh and the working directory). METHOD selects the initially
-%   active method: 'pcoa', 'anosim', or 'permanova'. DATAMATRIX is the
-%   n-by-p stacked series matrix (rows = horizons/samples, columns =
-%   series/variables, from multivariateLoadSelection), AXISVALUES the
-%   common depth/time column, SERIESNAMES the series display names, and
-%   BASENAME the export file base (first selected series).
-%
-%   The numerical kernels (multivariateDistanceMatrix, multivariatePcoa,
-%   multivariateAnosim, multivariatePermanova) are ported from PaleoAST,
-%   where they are cross-validated against R (vegan::vegdist,
-%   vegan::anosim, vegan::adonis2).
+function window = multivariateGUI(context,method,dataMatrix,axisValues,seriesNames,baseName,source)
+%MULTIVARIATEGUI Acycle's distance-based multivariate analysis window.
+%   PCoA runs on opening. The group tests wait for explicit boundaries.
 
-if nargin < 2 || isempty(method)
-    method = 'pcoa';
+if nargin < 4
+    error('Acycle:Multivariate:MissingData','Supply samples and their depth/time coordinates.');
+end
+validateattributes(dataMatrix,{'numeric'},{'2d','real','finite','nonempty'});
+validateattributes(axisValues,{'numeric'},{'vector','real','finite','numel',size(dataMatrix,1)});
+if nargin < 5 || isempty(seriesNames)
+    seriesNames = cellstr(compose("Variable %d",1:size(dataMatrix,2)));
 end
 if nargin < 6 || isempty(baseName)
     baseName = 'data';
 end
-if nargin < 3
-    error('Acycle:Multivariate:MissingData', ...
-        'multivariateGUI requires a stacked data matrix; load a selection first.');
+if nargin < 7 || isempty(source)
+    source = struct('directory',ac_working_directory('get',pwd),'files',{{}}, ...
+        'inputRows',size(dataMatrix,1),'excludedRows',0);
 end
-
-S = initState(context,method,dataMatrix,axisValues,seriesNames,baseName);
-S = createUI(S);
-updateDataLabels(S);
-setappdata(S.UIFigure,'MULTIVARIATE_STATE',S);
-
-if nargout > 0
-    varargout{1} = S.UIFigure;
+if isempty(method) || strcmpi(method,'ordination')
+    method = 'pcoa';
 end
-end
+method = validatestring(method,{'pcoa','anosim','permanova'});
+chinese = isfield(context,'lang_choice') && context.lang_choice == 1;
+settings = ac_user_settings('load');
 
-
-function S = initState(context,method,dataMatrix,axisValues,seriesNames,baseName)
 S = struct();
 S.ctx = context;
-S.bg = [0.94 0.94 0.94];
-S.blue = [0.08 0.02 0.95];
-S.red = [0.8 0 0];
-S.method = validateMethod(method);
 S.dataMatrix = double(dataMatrix);
 S.axisValues = double(axisValues(:));
-S.seriesNames = seriesNames;
-S.baseName = baseName;
+S.seriesNames = cellstr(string(seriesNames(:)).');
+S.baseName = char(baseName);
+S.source = source;
 S.unit = '';
-if isfield(context,'unit') && ~isempty(context.unit)
+if isfield(context,'unit') && ~strcmpi(context.unit,'unit')
     S.unit = char(context.unit);
 end
+S.method = method;
 S.run = struct();
+S.busy = false;
+S.progress = [];
+S.zscore = true;
+S.lastError = '';
+S.lastSavedDirectory = '';
+showWindow = strcmpi(get(groot,'DefaultFigureVisible'),'on');
+
+S.UIFigure = uifigure('Name',tr('Acycle - Multivariate Analysis','Acycle - 多变量分析'), ...
+    'Tag','multivariateGUI','Visible','off','Position',windowPosition(), ...
+    'Color',[0.94 0.94 0.94],'Resize','on','CloseRequestFcn',@onClose);
+window = S.UIFigure;
+try
+    buildUI();
+    updateGroupPreview();
+    if strcmp(S.method,'pcoa')
+        S.LStatus.Text = tr('Ready.','就绪。');
+    else
+        S.LStatus.Text = tr('Enter group boundaries, then select Run.','填写分组分界后，点击运行。');
+    end
+    publish();
+catch problem
+    delete(window);
+    rethrow(problem);
 end
-
-
-function method = validateMethod(method)
-if isstring(method)
-    method = char(method);
+if showWindow
+    window.Visible = 'on';
 end
-switch lower(method)
-    case {'pcoa','ordination'}
-        method = 'pcoa';
-    case 'anosim'
-        method = 'anosim';
-    case 'permanova'
-        method = 'permanova';
-    otherwise
-        method = 'pcoa';
-end
-end
-
-
-function S = createUI(S)
-S.UIFigure = uifigure('Name','Acycle: Multivariate Analysis (PCoA / ANOSIM / PERMANOVA)', ...
-    'Color',S.bg,'Position',[80 60 1180 740],'Resize','off');
-
-% ---- left column -----------------------------------------------------
-uilabel(S.UIFigure,'Position',[15 700 1150 30],'Text', ...
-    'Distance-based multivariate analysis of selected series', ...
-    'FontSize',15,'FontWeight','bold','HorizontalAlignment','left', ...
-    'BackgroundColor',S.bg);
-
-uieditfield(S.UIFigure,'text','Editable','off','Position',[15 674 1150 22], ...
-    'Value','PCoA: Gower 1966 | ANOSIM: Clarke 1993 | PERMANOVA: Anderson 2001 | ', ...
-    'p-values: Phipson & Smyth 2010','BackgroundColor',S.bg);
-
-% Method
-S.PMethod = uipanel(S.UIFigure,'Title','Method','Position',[15 552 320 114],'BackgroundColor',S.bg);
-% The SelectionChangedFcn is attached only after the initial selection is
-% made, so programmatic selection does not fire it during build-out.
-S.BGMethod = uibuttongroup(S.PMethod,'BorderType','none','BackgroundColor',S.bg, ...
-    'Units','pixels','Position',[1 1 316 88]);
-S.RPcoa = uiradiobutton(S.BGMethod,'Text','PCoA ordination (principal coordinates)', ...
-    'Tag','pcoa','Position',[12 64 292 18],'BackgroundColor',S.bg);
-S.RAnosim = uiradiobutton(S.BGMethod,'Text','ANOSIM (rank test between groups)', ...
-    'Tag','anosim','Position',[12 38 292 18],'BackgroundColor',S.bg);
-S.RPermanova = uiradiobutton(S.BGMethod,'Text','PERMANOVA (pseudo-F between groups)', ...
-    'Tag','permanova','Position',[12 12 292 18],'BackgroundColor',S.bg);
-switch S.method
-    case 'pcoa'
-        S.BGMethod.SelectedObject = S.RPcoa;
-    case 'anosim'
-        S.BGMethod.SelectedObject = S.RAnosim;
-    case 'permanova'
-        S.BGMethod.SelectedObject = S.RPermanova;
-end
-S.BGMethod.SelectionChangedFcn = @(src,evt)onMethodChange(src);
 if strcmp(S.method,'pcoa')
-    methodNote = 'Optional for PCoA (colors the ordination).';
-else
-    methodNote = 'The test permutes these group labels.';
+    onRun([],[]);
 end
 
-% Data summary
-S.PData = uipanel(S.UIFigure,'Title','Data (rows = samples, columns = series)', ...
-    'Position',[15 420 320 124],'BackgroundColor',S.bg);
-S.LDataSummary = uilabel(S.PData,'Position',[12 80 296 16],'Text','', ...
-    'BackgroundColor',S.bg,'FontWeight','bold');
-S.LAxisRange = uilabel(S.PData,'Position',[12 60 296 16],'Text','', ...
-    'BackgroundColor',S.bg);
-S.TSeriesNames = uitextarea(S.PData,'Position',[12 8 296 48],'Editable','off', ...
-    'BackgroundColor',[1 1 1]);
+    function buildUI()
+        outer = uigridlayout(S.UIFigure,[2 2]);
+        outer.RowHeight = {'1x',64};
+        outer.ColumnWidth = {302,'1x'};
+        outer.Padding = [12 12 12 10];
 
-% Distance metric
-S.PDistance = uipanel(S.UIFigure,'Title','Distance metric','Position',[15 312 320 100], ...
-    'BackgroundColor',S.bg);
-uilabel(S.PDistance,'Position',[12 52 120 18],'Text','Metric','BackgroundColor',S.bg);
-S.DMetric = uidropdown(S.PDistance, ...
-    'Items',{'Euclidean','Bray-Curtis','Jaccard','Manhattan'}, ...
-    'Value','Euclidean','Position',[140 48 160 22], ...
-    'ValueChangedFcn',@(src,evt)onMetricChange(src));
-S.CStandardize = uicheckbox(S.PDistance,'Text','Standardize variables (z-score)', ...
-    'Value',true,'Position',[12 26 250 18],'BackgroundColor',S.bg);
-uilabel(S.PDistance,'Position',[12 4 296 16], ...
-    'Text','Z-score each series before the distance is computed.', ...
-    'FontSize',9,'FontColor',[0.35 0.35 0.35],'BackgroundColor',S.bg);
+        controls = uigridlayout(outer,[12 2]);
+        controls.Layout.Row = 1;
+        controls.Layout.Column = 1;
+        controls.ColumnWidth = {103,'1x'};
+        controls.RowHeight = {27,51,27,26,27,28,39,27,28,27,27,70};
+        controls.Padding = [5 6 5 6];
+        controls.RowSpacing = 5;
+        controls.Scrollable = 'on';
 
-% Groups
-S.PGroups = uipanel(S.UIFigure,'Title','Groups (depth/time boundaries)', ...
-    'Position',[15 172 320 132],'BackgroundColor',S.bg);
-uilabel(S.PGroups,'Position',[12 86 200 16],'Text','Boundaries (ascending)','BackgroundColor',S.bg);
-S.EBoundaries = uieditfield(S.PGroups,'text','Value','','Position',[12 62 296 22], ...
-    'Tooltip','Split the depth/time axis into groups, e.g. "25 40" makes G1 < 25 <= G2 < 40 <= G3');
-uilabel(S.PGroups,'Position',[12 40 296 16],'Text', ...
-    'Required for ANOSIM / PERMANOVA (>= 2 groups).','BackgroundColor',S.bg);
-S.LGroupNote = uilabel(S.PGroups,'Position',[12 22 296 14],'Text',methodNote, ...
-    'FontSize',9,'FontColor',[0.35 0.35 0.35],'BackgroundColor',S.bg);
-S.LGroupSummary = uilabel(S.PGroups,'Position',[12 4 296 14],'Text','', ...
-    'FontSize',9,'FontColor',[0 0 0.6],'BackgroundColor',S.bg);
+        label(controls,1,1,tr('Method','方法'));
+        S.DMethod = uidropdown(controls,'Items',{tr('PCoA','主坐标分析 (PCoA)'), ...
+            'ANOSIM','PERMANOVA'},'ItemsData',{'pcoa','anosim','permanova'}, ...
+            'Value',S.method,'ValueChangedFcn',@onSettings);
+        place(S.DMethod,1,2);
 
-% Settings
-S.PSettings = uipanel(S.UIFigure,'Title','Test settings','Position',[15 64 320 100], ...
-    'BackgroundColor',S.bg);
-uilabel(S.PSettings,'Position',[12 52 150 16],'Text','Permutations','BackgroundColor',S.bg);
-S.EPermutations = uieditfield(S.PSettings,'text','Value','999','Position',[170 48 130 22]);
-uilabel(S.PSettings,'Position',[12 26 150 16],'Text','Random seed (empty = auto)','BackgroundColor',S.bg);
-S.ESeed = uieditfield(S.PSettings,'text','Value','','Position',[170 22 130 22]);
-uilabel(S.PSettings,'Position',[12 2 150 16],'Text','PCoA neg. eig. correction','BackgroundColor',S.bg);
-S.DCorrection = uidropdown(S.PSettings,'Items',{'cmdscale','lingoes'}, ...
-    'Value','cmdscale','Position',[170 0 130 22]);
+        summary = sprintf(tr('%d samples · %d variables · %d excluded rows', ...
+            '%d 个样本 · %d 个变量 · 剔除 %d 行'),size(S.dataMatrix,1), ...
+            size(S.dataMatrix,2),S.source.excludedRows);
+        selected = label(controls,2,[1 2],summary);
+        selected.WordWrap = 'on';
+        selected.Tooltip = strjoin(S.seriesNames,newline);
+        selected.FontWeight = 'bold';
 
-% Run + status
-S.BRun = uibutton(S.UIFigure,'push','Text','Run analysis', ...
-    'Position',[15 20 150 34],'BackgroundColor',S.blue,'FontColor','white', ...
-    'FontWeight','bold','ButtonPushedFcn',@(src,evt)onRun(src));
-S.BSaveData = uibutton(S.UIFigure,'push','Text','Save data', ...
-    'Position',[175 20 78 34],'ButtonPushedFcn',@(src,evt)onSaveData(src));
-S.BSaveFig = uibutton(S.UIFigure,'push','Text','Save figure', ...
-    'Position',[257 20 78 34],'ButtonPushedFcn',@(src,evt)onSaveFigure(src));
-S.LStatus = uilabel(S.UIFigure,'Position',[15 2 320 16],'Text','Ready.', ...
-    'FontSize',9,'FontColor',[0 0 0.6],'BackgroundColor',S.bg);
+        label(controls,3,1,tr('Distance','距离'));
+        S.DMetric = uidropdown(controls,'Items',{'Euclidean','Manhattan','Bray-Curtis', ...
+            tr('Jaccard (binary)','Jaccard（二元）')}, ...
+            'ItemsData',{'euclidean','manhattan','braycurtis','jaccard'}, ...
+            'Value','euclidean','ValueChangedFcn',@onSettings);
+        place(S.DMetric,3,2);
+        S.CStandardize = uicheckbox(controls,'Text',tr('Standardize variables (z-score)','变量标准化（z-score）'), ...
+            'Value',true,'ValueChangedFcn',@onStandardize);
+        place(S.CStandardize,4,[1 2]);
 
-% ---- right column ----------------------------------------------------
-S.AxOrdination = uiaxes(S.UIFigure,'Position',[355 392 395 268]);
-title(S.AxOrdination,'Ordination (PC1 vs PC2)');
-xlabel(S.AxOrdination,'PC1'); ylabel(S.AxOrdination,'PC2');
-grid(S.AxOrdination,'on'); box(S.AxOrdination,'on');
+        label(controls,5,1,tr('Group boundaries','分组分界'));
+        S.EBoundaries = uieditfield(controls,'text','Placeholder',tr('e.g. 25 40','例如 25 40'), ...
+            'ValueChangedFcn',@onSettings);
+        place(S.EBoundaries,5,2);
+        S.LGroupHint = label(controls,6,[1 2],'');
+        S.LGroupHint.WordWrap = 'on';
+        S.LGroupInfo = label(controls,7,[1 2],'');
+        S.LGroupInfo.WordWrap = 'on';
 
-S.AxSecondary = uiaxes(S.UIFigure,'Position',[760 392 405 268]);
-title(S.AxSecondary,'Scree / null distribution');
-grid(S.AxSecondary,'on'); box(S.AxSecondary,'on');
+        label(controls,8,1,tr('PCoA correction','排序校正'));
+        S.DCorrection = uidropdown(controls,'Items', ...
+            {tr('Uncorrected','无校正'),'Lingoes'},'ItemsData',{'cmdscale','lingoes'}, ...
+            'Value','cmdscale','ValueChangedFcn',@onSettings);
+        place(S.DCorrection,8,2);
 
-uilabel(S.UIFigure,'Position',[355 366 810 20],'Text','Results', ...
-    'FontWeight','bold','FontSize',12,'BackgroundColor',S.bg);
-S.TReport = uitextarea(S.UIFigure,'Position',[355 60 810 300], ...
-    'Editable','off','FontName','FixedWidth');
+        S.CPermute = uicheckbox(controls,'Text',tr('Exploratory permutation p-value','计算探索性置换 p 值'), ...
+            'Value',false,'ValueChangedFcn',@onSettings);
+        place(S.CPermute,9,[1 2]);
+        label(controls,10,1,tr('Permutations','置换次数'));
+        S.EPermutations = uieditfield(controls,'numeric','Value',999,'Limits',[1 100000], ...
+            'ValueChangedFcn',@onSettings);
+        place(S.EPermutations,10,2);
+        label(controls,11,1,tr('Random seed','随机种子'));
+        S.ESeed = uieditfield(controls,'text','Placeholder',tr('Auto if blank','留空自动生成'), ...
+            'ValueChangedFcn',@onSettings);
+        place(S.ESeed,11,2);
+        S.LDesign = label(controls,12,[1 2],'');
+        S.LDesign.WordWrap = 'on';
 
-setappdata(S.UIFigure,'MULTIVARIATE_STATE',S);
-end
+        results = uigridlayout(outer,[2 2]);
+        results.Layout.Row = 1;
+        results.Layout.Column = 2;
+        results.RowHeight = {'2x','1x'};
+        results.Padding = [4 3 4 3];
+        S.AxOrdination = uiaxes(results);
+        place(S.AxOrdination,1,1);
+        S.AxSecondary = uiaxes(results);
+        place(S.AxSecondary,1,2);
+        S.TReport = uitextarea(results,'Editable','off');
+        place(S.TReport,2,[1 2]);
 
+        actions = uigridlayout(outer,[2 4]);
+        actions.Layout.Row = 2;
+        actions.Layout.Column = [1 2];
+        actions.RowHeight = {'1x',28};
+        actions.RowSpacing = 3;
+        actions.ColumnWidth = {'1x',92,112,112};
+        actions.Padding = [5 0 5 0];
+        S.LStatus = label(actions,1,[1 4],'');
+        S.LStatus.WordWrap = 'on';
+        S.BRun = uibutton(actions,'Text',tr('Run','运行'),'ButtonPushedFcn',@onRun, ...
+            'FontWeight','bold','BackgroundColor',[0.11 0.02 0.97],'FontColor','white');
+        place(S.BRun,2,2);
+        S.BSaveData = uibutton(actions,'Text',tr('Save results','保存结果'),'ButtonPushedFcn',@onSave);
+        place(S.BSaveData,2,3);
+        S.BSaveAs = uibutton(actions,'Text',tr('Save as…','另存结果…'),'ButtonPushedFcn',@onSaveAs);
+        place(S.BSaveAs,2,4);
 
-function updateDataLabels(S)
-n = size(S.dataMatrix,1);
-p = size(S.dataMatrix,2);
-S.LDataSummary.Text = sprintf('%d series, %d samples (rows)',p,n);
-if isempty(S.unit)
-    S.LAxisRange.Text = sprintf('Axis range: [%.6g, %.6g]', ...
-        min(S.axisValues),max(S.axisValues));
-else
-    S.LAxisRange.Text = sprintf('Axis range: [%.6g, %.6g] %s', ...
-        min(S.axisValues),max(S.axisValues),S.unit);
-end
-if p <= 12
-    S.TSeriesNames.Value = strjoin(S.seriesNames,newline);
-else
-    S.TSeriesNames.Value = strjoin([S.seriesNames(1:11),{sprintf('... %d more',p-12)}],newline);
-end
-end
-
-
-function S = getState(handleObject)
-fig = ancestor(handleObject,'figure');
-S = getappdata(fig,'MULTIVARIATE_STATE');
-end
-
-
-function onMethodChange(src)
-S = getState(src);
-selected = S.BGMethod.SelectedObject;
-if isempty(selected)
-    return
-end
-S.method = selected.Tag;
-if strcmp(S.method,'pcoa')
-    S.LGroupNote.Text = 'Optional for PCoA (colors the ordination).';
-else
-    S.LGroupNote.Text = 'The test permutes these group labels.';
-end
-setappdata(S.UIFigure,'MULTIVARIATE_STATE',S);
-end
-
-
-function onMetricChange(src)
-S = getState(src);
-% Sensible standardization defaults: metrics that normalize or binarize
-% on their own do not want z-scored input.
-switch S.DMetric.Value
-    case {'Bray-Curtis','Jaccard'}
-        S.CStandardize.Value = false;
-    otherwise
-        S.CStandardize.Value = true;
-end
-setappdata(S.UIFigure,'MULTIVARIATE_STATE',S);
-end
-
-
-function onRun(src)
-S = getState(src);
-try
-    S.LStatus.Text = 'Computing...';
-    drawnow;
-
-    [metric,standardize] = readDistanceInputs(S);
-    needsGroups = ~strcmp(S.method,'pcoa');
-    [groups,groupNames] = readGroups(S,needsGroups);
-    if needsGroups
-        nPermutations = readPermutations(S);
-        randomSeed = readSeed(S);
-    else
-        nPermutations = 0;
-        randomSeed = [];
+        set(findall(S.UIFigure,'-property','FontSize'),'FontSize',settings.fontSize);
+        title(S.AxOrdination,tr('Principal coordinates','主坐标'));
+        title(S.AxSecondary,tr('Analysis summary','分析摘要'));
     end
 
-    % Snapshot the exact inputs used by this run so the exported
-    % parameter table cannot drift from the live dialog fields.
-    S.run.inputs = struct('method',S.method,'metric',metric, ...
-        'standardize',logical(standardize),'permutations',nPermutations, ...
-        'boundariesText',S.EBoundaries.Value,'seedText',S.ESeed.Value, ...
-        'correction',S.DCorrection.Value);
 
-    distanceMatrix = multivariateDistanceMatrix(S.dataMatrix,metric,standardize);
-
-    switch S.method
-        case 'pcoa'
-            S = runPcoa(S,distanceMatrix,groups,groupNames);
-        case 'anosim'
-            result = multivariateAnosim(distanceMatrix,groups, ...
-                'Permutations',nPermutations,'RandomSeed',randomSeed);
-            S = runGroupTest(S,distanceMatrix,groups,groupNames,result,'anosim');
-        case 'permanova'
-            result = multivariatePermanova(distanceMatrix,groups, ...
-                'Permutations',nPermutations,'RandomSeed',randomSeed);
-            S = runGroupTest(S,distanceMatrix,groups,groupNames,result,'permanova');
-    end
-
-    setappdata(S.UIFigure,'MULTIVARIATE_STATE',S);
-    S.LStatus.Text = 'Done. Use "Save data" to export results.';
-catch ME
-    % S was not mutated on this path; leave any previous run state intact.
-    S.LStatus.Text = 'Failed.';
-    uialert(S.UIFigure,ME.message,'Multivariate Analysis','Icon','warning');
-end
-end
-
-
-function [metric,standardize] = readDistanceInputs(S)
-switch S.DMetric.Value
-    case 'Euclidean'
-        metric = 'euclidean';
-    case 'Bray-Curtis'
-        metric = 'braycurtis';
-    case 'Jaccard'
-        metric = 'jaccard';
-    case 'Manhattan'
-        metric = 'manhattan';
-    otherwise
-        metric = 'euclidean';
-end
-standardize = S.CStandardize.Value;
-end
-
-
-function nPermutations = readPermutations(S)
-nPermutations = str2double(S.EPermutations.Value);
-if isnan(nPermutations) || nPermutations < 1 || nPermutations ~= round(nPermutations)
-    error('Acycle:Multivariate:InvalidPermutationsInput', ...
-        'The number of permutations must be a positive integer.');
-end
-if nPermutations > 100000
-    error('Acycle:Multivariate:TooManyPermutations', ...
-        'Use at most 100000 permutations.');
-end
-end
-
-
-function randomSeed = readSeed(S)
-seedValue = str2double(S.ESeed.Value);
-if isnan(seedValue)
-    randomSeed = [];
-else
-    if seedValue < 0 || seedValue ~= round(seedValue)
-        error('Acycle:Multivariate:InvalidSeedInput', ...
-            'The random seed must be a non-negative integer (leave empty for a random seed).');
-    end
-    randomSeed = seedValue;
-end
-end
-
-
-function [groups,groupNames] = readGroups(S,required)
-boundariesText = S.EBoundaries.Value;
-if isempty(strtrim(boundariesText))
-    if required
-        error('Acycle:Multivariate:NoBoundaries', ...
-            ['Enter ascending depth/time boundaries that define the ', ...
-             'groups, e.g. "25 40".']);
-    end
-    groups = [];
-    groupNames = {};
-    S.LGroupSummary.Text = 'Single group (no boundaries).';
-    return
-end
-[groupIndex,groupNames] = multivariateGroupLabels(S.axisValues,boundariesText);
-counts = histcounts(groupIndex,0.5:max(groupIndex)+0.5);
-S.LGroupSummary.Text = sprintf('Groups: %s', ...
-    strjoin(arrayfun(@(k)sprintf('G%d=%d',k,counts(k)),1:max(groupIndex), ...
-    'UniformOutput',false),' '));
-if ~required && max(groupIndex) < 2
-    groups = [];
-    groupNames = {};
-    S.LGroupSummary.Text = 'Single group (boundaries cover no split).';
-else
-    groups = groupIndex;
-end
-end
-
-
-function S = runPcoa(S,distanceMatrix,groups,groupNames)
-result = multivariatePcoa(distanceMatrix,'Correction',S.DCorrection.Value);
-S.run.method = 'pcoa';
-S.run.result = result;
-S.run.distanceMatrix = distanceMatrix;
-S.run.groups = groups;
-S.run.groupNames = groupNames;
-S.run.metricUsed = currentMetricName(S);
-S.run.nullValues = [];
-plotOrdination(S,result,groups,groupNames);
-plotScree(S,result);
-S.TReport.Value = buildPcoaReport(S,result);
-disp('>>  Multivariate analysis (PCoA): done. Use Save data to export files.');
-end
-
-
-function S = runGroupTest(S,distanceMatrix,groups,groupNames,result,kind)
-ordinateResult = multivariatePcoa(distanceMatrix);
-S.run.method = kind;
-S.run.result = result;
-S.run.ordinateResult = ordinateResult;
-S.run.distanceMatrix = distanceMatrix;
-S.run.groups = groups;
-S.run.groupNames = groupNames;
-S.run.metricUsed = currentMetricName(S);
-S.run.nullValues = result.nullDistribution;
-plotOrdination(S,ordinateResult,groups,groupNames);
-plotNullDistribution(S,result.nullDistribution,result,kind);
-if strcmp(kind,'anosim')
-    S.TReport.Value = buildAnosimReport(S,result);
-else
-    S.TReport.Value = buildPermanovaReport(S,result);
-end
-disp('>>  Multivariate analysis: done. Use Save data to export files.');
-end
-
-
-function name = currentMetricName(S)
-switch S.DMetric.Value
-    case 'Euclidean'
-        name = 'euclidean';
-    case 'Bray-Curtis'
-        name = 'braycurtis';
-    case 'Jaccard'
-        name = 'jaccard';
-    case 'Manhattan'
-        name = 'manhattan';
-    otherwise
-        name = 'euclidean';
-end
-end
-
-
-function plotOrdination(S,ordinateResult,groups,groupNames)
-ax = S.AxOrdination;
-cla(ax,'reset');
-hold(ax,'on');
-coords = ordinateResult.coordinates;
-k = size(coords,2);
-if k >= 2
-    xValues = coords(:,1);
-    yValues = coords(:,2);
-else
-    xValues = coords(:,1);
-    yValues = zeros(size(xValues));
-end
-prop1 = ordinateResult.proportionExplained(1);
-if k >= 2
-    prop2 = ordinateResult.proportionExplained(2);
-else
-    prop2 = 0;
-end
-if isempty(groups)
-    scatter(ax,xValues,yValues,28,[0.16 0.32 0.75],'filled');
-else
-    colors = lines(max(groups));
-    for g = 1:max(groups)
-        idx = groups == g;
-        name = 'G?';
-        if g <= numel(groupNames)
-            name = groupNames{g};
+    function onSettings(~,~)
+        if S.busy
+            return
         end
-        scatter(ax,xValues(idx),yValues(idx),28,colors(g,:),'filled', ...
-            'DisplayName',sprintf('%s (n=%d)',name,sum(idx)));
-    end
-    try
-        legend(ax,'show','Location','best','Box','off');
-    catch
-    end
-end
-hold(ax,'off');
-xlabel(ax,sprintf('PC1 (%.1f%%)',prop1));
-ylabel(ax,sprintf('PC2 (%.1f%%)',prop2));
-title(ax,'Ordination (PC1 vs PC2)');
-end
-
-
-function plotScree(S,ordinateResult)
-ax = S.AxSecondary;
-cla(ax,'reset');
-eigenvalues = ordinateResult.eigenvalues;
-k = numel(eigenvalues);
-yyaxis(ax,'left');
-bar(ax,1:k,eigenvalues,0.6,'FaceColor',[0.2 0.4 0.75]);
-ylabel(ax,'Eigenvalue');
-yyaxis(ax,'right');
-plot(ax,1:k,ordinateResult.cumulativeProportion,'-o','LineWidth',1.2, ...
-    'Color',[0.85 0.33 0.1],'MarkerFaceColor',[0.85 0.33 0.1]);
-ylabel(ax,'Cumulative %');
-ax.YAxis(2).Limits = [0 100];
-xlabel(ax,'Principal coordinate');
-title(ax,'Scree plot (line: cumulative %)');
-if k <= 30
-    ax.XTick = 1:k;
-end
-end
-
-
-function plotNullDistribution(S,nullValues,result,kind)
-ax = S.AxSecondary;
-cla(ax,'reset');
-if strcmp(kind,'anosim')
-    observed = result.statistic;
-    statisticLabel = 'ANOSIM R';
-else
-    observed = result.fStatistic;
-    statisticLabel = 'PERMANOVA F';
-end
-if isempty(nullValues) || ~any(isfinite(nullValues))
-    text(ax,0.5,0.5,sprintf('%s = %.4f\n(p = %.4f)', ...
-        statisticLabel,observed,result.pValue),'HorizontalAlignment','center', ...
-        'Units','normalized');
-    title(ax,sprintf('Observed %s',statisticLabel));
-    return
-end
-histogram(ax,nullValues(isfinite(nullValues)),30, ...
-    'FaceColor',[0.55 0.65 0.85],'EdgeColor','none');
-hold(ax,'on');
-% The observed statistic can sit outside the null range; widen the x-limits
-% so the marker line and label stay visible.
-yl = ax.YLim;
-xl = ax.XLim;
-lowerLimit = min(xl(1),observed);
-upperLimit = max(xl(2),observed);
-span = max(upperLimit - lowerLimit,eps);
-ax.XLim = [lowerLimit - 0.02*span,upperLimit + 0.10*span];
-yl = ax.YLim;
-plot(ax,[observed observed],yl,'-','Color',S.red,'LineWidth',1.6);
-text(ax,observed,yl(2)*0.95,sprintf('  observed = %.4f',observed), ...
-    'Color',S.red,'FontSize',9);
-hold(ax,'off');
-xlabel(ax,statisticLabel);
-ylabel(ax,'Permutations');
-title(ax,sprintf('Null distribution (%d label permutations)',result.permutations));
-end
-
-
-function groupCountsText = formatGroupCounts(groupCounts)
-parts = cell(size(groupCounts,1),1);
-for k = 1:size(groupCounts,1)
-    parts{k} = sprintf('G%d=%d',groupCounts(k,1),groupCounts(k,2));
-end
-groupCountsText = strjoin(parts,'  ');
-end
-
-
-function report = buildPcoaReport(S,result)
-lines = {};
-lines{end+1} = 'Principal Coordinate Analysis (PCoA)';
-lines{end+1} = '===================================';
-lines{end+1} = sprintf('Samples: %d      Metric: %s      Correction: %s', ...
-    size(result.distanceMatrix,1),currentMetricName(S),result.correction);
-lines{end+1} = sprintf('Negative eigenvalue sum: %.6g',result.negativeEigenvalueSum);
-lines{end+1} = '';
-lines{end+1} = 'Coord | Eigenvalue |  Percent | Cumulative';
-lines{end+1} = '------------------------------------------';
-for k = 1:min(10,numel(result.eigenvalues))
-    lines{end+1} = sprintf('PC%3d | %10.4f | %8.3f | %8.3f', ...
-        k,result.eigenvalues(k),result.proportionExplained(k), ...
-        result.cumulativeProportion(k));
-end
-lines{end+1} = '';
-if result.negativeEigenvalueSum < 0
-    lines{end+1} = 'Negative eigenvalues indicate non-Euclidean distance';
-    lines{end+1} = 'structure (common for Bray-Curtis/Jaccard). Their axes';
-    lines{end+1} = 'are excluded from the coordinates (R cmdscale default),';
-    lines{end+1} = 'or use the lingoes correction to shift them away.';
-else
-    lines{end+1} = 'All eigenvalues are non-negative (Euclidean-embeddable).';
-end
-report = strjoin(lines,newline);
-end
-
-
-function report = buildAnosimReport(S,result)
-lines = {};
-lines{end+1} = 'Analysis of Similarities (ANOSIM)';
-lines{end+1} = '=================================';
-lines{end+1} = sprintf('Samples: %d      Groups: %d      Metric: %s', ...
-    result.nSamples,result.nGroups,currentMetricName(S));
-lines{end+1} = sprintf('Group sizes: %s',formatGroupCounts(result.groupCounts));
-lines{end+1} = '';
-lines{end+1} = sprintf('R (raw, Clarke 1993)     : %.4f',result.statistic);
-lines{end+1} = sprintf('R (PAI-corrected)        : %.4f',result.rPai);
-lines{end+1} = sprintf('p-value (permutation)    : %.4f',result.pValue);
-lines{end+1} = sprintf('Permutations             : %d      seed: %d', ...
-    result.permutations,result.randomSeed);
-lines{end+1} = sprintf('Mean rank within groups  : %.2f',result.meanRankWithin);
-lines{end+1} = sprintf('Mean rank between groups : %.2f',result.meanRankBetween);
-lines{end+1} = '';
-lines{end+1} = 'Interpretation: R close to 1 = between-group dissimilarities';
-lines{end+1} = 'exceed within-group dissimilarities (groups distinct).';
-lines{end+1} = 'R close to 0 = no grouping structure; R < 0 = groups more';
-lines{end+1} = 'similar across groups than within.';
-lines{end+1} = '';
-lines{end+1} = 'Note: samples along a depth/time axis are serially';
-lines{end+1} = 'autocorrelated; treat p-values as exploratory.';
-report = strjoin(lines,newline);
-end
-
-
-function report = buildPermanovaReport(S,result)
-lines = {};
-lines{end+1} = 'Permutational Multivariate Analysis of Variance (PERMANOVA)';
-lines{end+1} = '===========================================================';
-lines{end+1} = sprintf('Samples: %d      Groups: %d      Metric: %s', ...
-    result.nSamples,result.nGroups,currentMetricName(S));
-lines{end+1} = sprintf('Group sizes: %s',formatGroupCounts(result.groupCounts));
-lines{end+1} = '';
-lines{end+1} = sprintf('F (pseudo-F)             : %.4f',result.fStatistic);
-lines{end+1} = sprintf('p-value (permutation)    : %.4f',result.pValue);
-lines{end+1} = sprintf('Permutations             : %d      seed: %d', ...
-    result.permutations,result.randomSeed);
-lines{end+1} = '';
-lines{end+1} = sprintf('SS between groups        : %.4f   df: %d', ...
-    result.ssBetween,result.dfBetween);
-lines{end+1} = sprintf('SS within groups         : %.4f   df: %d', ...
-    result.ssWithin,result.dfWithin);
-lines{end+1} = sprintf('SS total                 : %.4f',result.ssTotal);
-lines{end+1} = sprintf('R^2 (SS_B / SS_T)        : %.4f',result.rSquared);
-lines{end+1} = '';
-lines{end+1} = 'Interpretation: large F with small p = group centroids';
-lines{end+1} = 'differ in multivariate space (Anderson 2001).';
-lines{end+1} = '';
-lines{end+1} = 'Note: samples along a depth/time axis are serially';
-lines{end+1} = 'autocorrelated; treat p-values as exploratory.';
-report = strjoin(lines,newline);
-end
-
-
-function onSaveData(src)
-S = getState(src);
-if ~isfield(S,'run') || ~isfield(S.run,'method') || isempty(S.run.method)
-    uialert(S.UIFigure,'Run an analysis first.','Multivariate Analysis','Icon','warning');
-    return
-end
-try
-    CDac_pwd;   % cd to Acycle working directory; stashes pre_dirML
-    writeResultFiles(S);
-    refreshMainList(S);
-    if exist('pre_dirML','var')
-        cd(pre_dirML);
-    end
-    S.LStatus.Text = 'Data saved.';
-    disp('>>  Multivariate analysis: files written to the Acycle working directory.');
-catch ME
-    if exist('pre_dirML','var')
-        cd(pre_dirML);
-    end
-    S.LStatus.Text = 'Saving failed.';
-    uialert(S.UIFigure,ME.message,'Multivariate Analysis','Icon','warning');
-end
-setappdata(S.UIFigure,'MULTIVARIATE_STATE',S);
-end
-
-
-function onSaveFigure(src)
-S = getState(src);
-if ~isfield(S,'run') || ~isfield(S.run,'method') || isempty(S.run.method)
-    uialert(S.UIFigure,'Run an analysis first.','Multivariate Analysis','Icon','warning');
-    return
-end
-try
-    [file,path] = uiputfile({'*.pdf','PDF (vector)';'*.fig','MATLAB figure'}, ...
-        'Save multivariate figure',[S.baseName '-MV-figure.pdf']);
-    if isequal(file,0)
-        return
-    end
-    fig = buildExportFigure(S);
-    target = fullfile(path,file);
-    if endsWith(file,'.fig','IgnoreCase',true)
-        savefig(fig,target);
-    else
-        exportgraphics(fig,target,'ContentType','vector');
-    end
-    close(fig);
-    S.LStatus.Text = 'Figure saved.';
-catch ME
-    S.LStatus.Text = 'Saving figure failed.';
-    uialert(S.UIFigure,ME.message,'Multivariate Analysis','Icon','warning');
-end
-setappdata(S.UIFigure,'MULTIVARIATE_STATE',S);
-end
-
-
-function writeResultFiles(S)
-prefix = S.baseName;
-if size(S.dataMatrix,2) > 1
-    prefix = [prefix '-w-others'];
-end
-run = S.run;
-n = size(S.dataMatrix,1);
-
-% Group assignment file: axis + group index (always written so the
-% grouping can be verified downstream).
-if isempty(run.groups)
-    groupColumn = ones(n,1);
-else
-    groupColumn = run.groups;
-end
-dlmwrite(exportPath(sprintf('%s-MV-groups.txt',prefix)), ...
-    [S.axisValues,groupColumn],'delimiter',' ','precision',9);
-
-% Distance matrix (cap the file size for very long records).
-if n <= 2000
-    dlmwrite(exportPath(sprintf('%s-MV-distance.txt',prefix)), ...
-        run.distanceMatrix,'delimiter',' ','precision',9);
-end
-
-switch run.method
-    case 'pcoa'
-        result = run.result;
-        rowCount = size(result.coordinates,1);
-        coordinates = [S.axisValues(1:rowCount),result.coordinates];
-        dlmwrite(exportPath(sprintf('%s-MV-PCoA-coordinates.txt',prefix)), ...
-            coordinates,'delimiter',' ','precision',9);
-        dlmwrite(exportPath(sprintf('%s-MV-PCoA-eigenvalues.txt',prefix)), ...
-            [result.eigenvalues,result.proportionExplained, ...
-             result.cumulativeProportion],'delimiter',' ','precision',9);
-        writeReport(exportPath(sprintf('%s-MV-PCoA-results.txt',prefix)), ...
-            S.TReport.Value);
-    case 'anosim'
-        result = run.result;
-        dlmwrite(exportPath(sprintf('%s-MV-ANOSIM-null.txt',prefix)), ...
-            [run.nullValues(:);result.statistic],'delimiter',' ','precision',9);
-        writeReport(exportPath(sprintf('%s-MV-ANOSIM-results.txt',prefix)), ...
-            S.TReport.Value);
-    case 'permanova'
-        result = run.result;
-        dlmwrite(exportPath(sprintf('%s-MV-PERMANOVA-null.txt',prefix)), ...
-            [run.nullValues(:);result.fStatistic],'delimiter',' ','precision',9);
-        writeReport(exportPath(sprintf('%s-MV-PERMANOVA-results.txt',prefix)), ...
-            S.TReport.Value);
-end
-
-writeParameterTable(S,prefix);
-end
-
-
-function path = exportPath(name)
-if exist(name,'file') == 2
-    [~,base,extension] = fileparts(name);
-    path = sprintf('%s-%s%s',base,datestr(now,'yyyymmddTHHMMSS'),extension);
-else
-    path = name;
-end
-end
-
-
-function writeReport(path,reportText)
-fid = fopen(path,'w');
-if fid == -1
-    error('Acycle:Multivariate:WriteFailed','Could not open "%s" for writing.',path);
-end
-cleanup = onCleanup(@() fclose(fid));
-fprintf(fid,'%s\r\n',strrep(reportText,newline,sprintf('\r\n')));
-end
-
-
-function writeParameterTable(S,prefix)
-n = size(S.dataMatrix,1);
-p = size(S.dataMatrix,2);
-inputs = S.run.inputs;
-parameterGrid = cell(14,6);
-parameterGrid(1,1) = {'Detailed Parameters Used in Data Processing by Acycle'};
-parameterGrid(2,:) = {'Parameter','Value','','Parameter','Value',''};
-parameterGrid(3,:) = {'Analysis','Multivariate (distance-based)','','Series analyzed (columns)',p,''};
-parameterGrid(4,:) = {'Method',capitalize(inputs.method),'','Samples (rows)',n,''};
-parameterGrid(5,:) = {'Distance metric',inputs.metric,'','Standardized (z-score)',num2str(inputs.standardize),''};
-parameterGrid(6,:) = {'Group boundaries',inputs.boundariesText,'','Groups defined',num2str(numel(S.run.groupNames)),''};
-if strcmp(inputs.method,'pcoa')
-    parameterGrid(7,:) = {'Eigenvalue correction',inputs.correction,'','Permutations','-',''};
-else
-    parameterGrid(7,:) = {'Eigenvalue correction','-','','Permutations',num2str(S.run.result.permutations),''};
-end
-if isfield(S.run.result,'randomSeed')
-    seedText = num2str(S.run.result.randomSeed);
-else
-    seedText = '-';
-end
-% Component count comes from the ordination: for PCoA the result itself,
-% for ANOSIM/PERMANOVA the companion ordination used for the plot.
-if isfield(S.run,'ordinateResult')
-    componentText = num2str(size(S.run.ordinateResult.coordinates,2));
-elseif strcmp(S.run.method,'pcoa')
-    componentText = num2str(size(S.run.result.coordinates,2));
-else
-    componentText = '0';
-end
-parameterGrid(8,:) = {'Random seed',seedText,'','PCoA components exported',componentText,''};
-parameterGrid(9,:) = {'Statistical software','Acycle (MATLAB)','','Algorithm source','PaleoAST (R-validated)',''};
-parameterGrid(10,:) = {'References','','','','',''};
-parameterGrid(11,:) = {'  Gower (1966) Some distance properties of latent root','','','','',''};
-parameterGrid(12,:) = {'  Clarke (1993) Non-parametric multivariate analyses','','','','',''};
-parameterGrid(13,:) = {'  Anderson (2001) Austral Ecology 26: 32-46','','','','',''};
-parameterGrid(14,:) = {'  Phipson & Smyth (2010) Statistical Applications in','','','','',''};
-writecell(parameterGrid,exportPath(sprintf('%s-MV-parameters.xls',prefix)), ...
-    'Sheet','Multivariate','WriteVariableNames',false);
-end
-
-
-function text = capitalize(text)
-if isempty(text)
-    return
-end
-text = [upper(text(1)),text(2:end)];
-end
-
-
-function fig = buildExportFigure(S)
-fig = figure('Visible','off','Color','w','Position',[100 100 1000 420]);
-tiledlayout(fig,1,2,'TileSpacing','compact','Padding','compact');
-
-nexttile;
-hold('on');
-if strcmp(S.run.method,'pcoa')
-    coords = S.run.result.coordinates;
-else
-    coords = S.run.ordinateResult.coordinates;
-end
-k = size(coords,2);
-if k >= 2
-    xValues = coords(:,1); yValues = coords(:,2);
-else
-    xValues = coords(:,1); yValues = zeros(size(xValues));
-end
-if isempty(S.run.groups)
-    scatter(xValues,yValues,28,[0.16 0.32 0.75],'filled');
-else
-    colors = lines(max(S.run.groups));
-    for g = 1:max(S.run.groups)
-        idx = S.run.groups == g;
-        name = 'G?';
-        if g <= numel(S.run.groupNames)
-            name = S.run.groupNames{g};
+        S.method = S.DMethod.Value;
+        if ~isempty(fieldnames(S.run))
+            S.run = struct();
+            clearResult();
         end
-        scatter(xValues(idx),yValues(idx),28,colors(g,:),'filled', ...
-            'DisplayName',sprintf('%s (n=%d)',name,sum(idx)));
+        S.lastError = '';
+        S.LStatus.Text = tr('Settings changed. Select Run.','设置已更新，请点击运行。');
+        updateGroupPreview();
+        publish();
     end
-    legend('show','Location','best','Box','off');
-end
-hold('off');
-xlabel('PC1'); ylabel('PC2');
-title('Ordination (PC1 vs PC2)');
 
-nexttile;
-if strcmp(S.run.method,'pcoa')
-    result = S.run.result;
-    kk = numel(result.eigenvalues);
-    yyaxis left;
-    bar(1:kk,result.eigenvalues,0.6,'FaceColor',[0.2 0.4 0.75]);
-    ylabel('Eigenvalue');
-    yyaxis right;
-    plot(1:kk,result.cumulativeProportion,'-o','LineWidth',1.2, ...
-        'Color',[0.85 0.33 0.1],'MarkerFaceColor',[0.85 0.33 0.1]);
-    ylabel('Cumulative %');
-    ylim([0 100]);
-    xlabel('Principal coordinate');
-    title('Scree plot (line: cumulative %)');
-else
-    nullValues = S.run.nullValues;
-    if strcmp(S.run.method,'anosim')
-        observed = S.run.result.statistic;
-        label = 'ANOSIM R';
-    else
-        observed = S.run.result.fStatistic;
-        label = 'PERMANOVA F';
+
+    function onStandardize(~,~)
+        S.zscore = S.CStandardize.Value;
+        onSettings([],[]);
     end
-    histogram(nullValues(isfinite(nullValues)),30, ...
-        'FaceColor',[0.55 0.65 0.85],'EdgeColor','none');
-    hold('on');
-    yl = ylim;
-    plot([observed observed],yl,'-','Color',[0.8 0 0],'LineWidth',1.6);
-    hold('off');
-    xlabel(label); ylabel('Permutations');
-    title(sprintf('Null distribution (p = %.4f)',S.run.result.pValue));
-end
+
+
+    function updateGroupPreview()
+        text = strtrim(S.EBoundaries.Value);
+        if isempty(text)
+            S.LGroupInfo.Text = '';
+            S.LGroupInfo.Tooltip = '';
+            return
+        end
+        try
+            [~,names,counts] = multivariateGroupLabels(S.axisValues,text);
+            info = char(strjoin(compose("%s=%d",string(names(:)),counts),', '));
+            S.LGroupInfo.Text = info;
+            S.LGroupInfo.Tooltip = info;
+        catch problem
+            S.LGroupInfo.Text = tr('Check the group boundaries.','请检查分组分界。');
+            S.LGroupInfo.Tooltip = problem.message;
+        end
+    end
+
+
+    function publish()
+        standardizationAllowed = canStandardize(S.DMetric.Value);
+        groupTest = ~strcmp(S.DMethod.Value,'pcoa');
+        editable = ~S.busy;
+        controls = {S.DMethod,S.DMetric,S.EBoundaries,S.DCorrection,S.BRun};
+        for k = 1:numel(controls)
+            controls{k}.Enable = editable;
+        end
+        S.CStandardize.Enable = editable && standardizationAllowed;
+        S.CStandardize.Value = standardizationAllowed && S.zscore;
+        S.CPermute.Enable = editable && groupTest;
+        S.EPermutations.Enable = editable && groupTest && S.CPermute.Value;
+        S.ESeed.Enable = S.EPermutations.Enable;
+        canSave = editable && ~isempty(fieldnames(S.run));
+        S.BSaveData.Enable = canSave;
+        S.BSaveAs.Enable = canSave;
+        if groupTest
+            S.LGroupHint.Text = tr('A boundary belongs to the higher interval.', ...
+                '分界值归入坐标值较高的区间。');
+            S.LDesign.Text = tr('Depth/time samples may be autocorrelated. Free shuffles are exploratory here.', ...
+                '相邻层位可能自相关。此处自由置换的 p 值仅供探索。');
+        else
+            S.LGroupHint.Text = tr('Optional. Only used to color the PCoA.', ...
+                '可选，仅用于给主坐标图着色。');
+            S.LDesign.Text = '';
+        end
+        setappdata(S.UIFigure,'MULTIVARIATE_STATE',S);
+    end
+
+
+    function onRun(~,~)
+        if S.busy
+            return
+        end
+        S.method = S.DMethod.Value;
+        S.busy = true;
+        S.run = struct();
+        S.lastError = '';
+        S.LStatus.Text = tr('Preparing analysis…','正在准备分析…');
+        clearResult();
+        cleanup = onCleanup(@finishWork); %#ok<NASGU>
+        publish();
+        try
+            [inputs,groups,names,counts] = readInputs();
+            if showWindow
+                S.progress = uiprogressdlg(S.UIFigure,'Title', ...
+                    tr('Multivariate Analysis','多变量分析'),'Cancelable','on');
+            end
+            distanceMessage = tr('Computing pairwise distances…','正在计算样本间距离…');
+            D = multivariateDistanceMatrix(S.dataMatrix,inputs.metric,inputs.standardize, ...
+                @(fraction)updateProgress(distanceMessage,0.6*fraction));
+
+            if strcmp(S.method,'pcoa')
+                statistics = [];
+            else
+                permutationMessage = tr('Computing group statistics…','正在计算分组统计量…');
+                updateProgress(permutationMessage,0.6);
+                args = {'Permutations',inputs.permutations,'RandomSeed',inputs.seed, ...
+                    'ProgressFcn',@(fraction)updateProgress(permutationMessage,0.6+0.23*fraction)};
+                if strcmp(S.method,'anosim')
+                    statistics = multivariateAnosim(D,groups,args{:});
+                else
+                    statistics = multivariatePermanova(D,groups,args{:});
+                end
+            end
+            ordinationMessage = tr('Computing principal coordinates…','正在计算主坐标…');
+            updateProgress(ordinationMessage,0.85);
+            ordination = multivariatePcoa(D,'Correction',inputs.correction);
+            updateProgress(tr('Drawing results…','正在绘制结果…'),0.97);
+            if isempty(statistics)
+                statistics = ordination;
+            end
+            run = struct('method',S.method,'inputs',inputs,'groups',groups, ...
+                'groupNames',{names},'groupCounts',counts,'distanceMatrix',D, ...
+                'result',statistics,'ordinateResult',ordination);
+            run.report = buildReport(run);
+            drawResults(S.AxOrdination,S.AxSecondary,run);
+            S.TReport.Value = splitlines(string(run.report));
+            S.run = run;
+            S.LStatus.Text = tr('Analysis complete.','分析完成。');
+        catch problem
+            if strcmp(problem.identifier,'Acycle:Multivariate:Cancelled')
+                S.LStatus.Text = tr('Analysis cancelled.','已取消分析。');
+            else
+                S.lastError = problem.identifier;
+                S.TReport.Value = splitlines(string(problem.message));
+                S.LStatus.Text = tr('Analysis failed. See details in the report pane.', ...
+                    '分析未完成，请查看结果区的提示。');
+            end
+        end
+    end
+
+
+    function [inputs,groups,names,counts] = readInputs()
+        n = size(S.dataMatrix,1);
+        if n > 3000
+            error('Acycle:Multivariate:SampleLimit','%s',sprintf(tr( ...
+                'Selected data have %d samples. This window supports at most 3000. Select a shorter interval or resample first.', ...
+                '当前有 %d 个样本。此窗口最多支持 3000 个。请缩小分析区间或先重采样。'),n));
+        end
+        inputs = struct('metric',S.DMetric.Value,'standardize',S.CStandardize.Value, ...
+            'boundaries',strtrim(S.EBoundaries.Value),'correction',S.DCorrection.Value, ...
+            'permutations',0,'seed',[],'permutationDesign','None (descriptive)');
+        [groups,names,counts] = multivariateGroupLabels(S.axisValues,inputs.boundaries);
+        if strcmp(S.method,'pcoa')
+            if isempty(inputs.boundaries)
+                groups = [];
+            end
+            return
+        end
+        if nnz(counts) < 2
+            error('Acycle:Multivariate:NeedTwoGroups','%s',tr( ...
+                'Enter boundaries that place the data into at least two nonempty groups.', ...
+                '请输入分界，使数据落入至少两个非空组。'));
+        end
+        if S.CPermute.Value
+            inputs.permutations = S.EPermutations.Value;
+            validateattributes(inputs.permutations,{'numeric'}, ...
+                {'scalar','finite','integer','>=',1,'<=',100000});
+            maxPermutations = floor(2.5e8/(n*(n-1)/2));
+            if inputs.permutations > maxPermutations
+                error('Acycle:Multivariate:PermutationLimit','%s',sprintf(tr( ...
+                    'For %d samples, use at most %d permutations in the window.', ...
+                    '%d 个样本在此窗口中最多可运行 %d 次置换。'),n,maxPermutations));
+            end
+            seedText = strtrim(S.ESeed.Value);
+            if ~isempty(seedText)
+                inputs.seed = str2double(seedText);
+                validateattributes(inputs.seed,{'numeric'}, ...
+                    {'real','scalar','finite','integer','>=',0,'<=',2^32-1});
+            end
+            inputs.permutationDesign = 'Free label permutation (exploratory for ordered samples)';
+        end
+    end
+
+
+    function updateProgress(message,fraction)
+        if ~isempty(S.progress) && isvalid(S.progress)
+            S.progress.Message = message;
+            S.progress.Value = fraction;
+            drawnow limitrate
+            if S.progress.CancelRequested
+                error('Acycle:Multivariate:Cancelled','Multivariate analysis cancelled.');
+            end
+        end
+    end
+
+
+    function finishWork()
+        if ~isempty(S.progress) && isvalid(S.progress)
+            close(S.progress);
+        end
+        S.progress = [];
+        S.busy = false;
+        if isgraphics(S.UIFigure)
+            publish();
+        end
+    end
+
+
+    function clearResult()
+        cla(S.AxOrdination,'reset');
+        cla(S.AxSecondary,'reset');
+        S.TReport.Value = '';
+    end
+
+
+    function onSaveAs(~,~)
+        if S.busy || isempty(fieldnames(S.run))
+            return
+        end
+        initialDirectory = S.source.directory;
+        if ~isfolder(initialDirectory)
+            initialDirectory = pwd;
+        end
+        directory = uigetdir(initialDirectory,tr('Choose a results folder','选择结果保存位置'));
+        if ~isequal(directory,0)
+            onSave([],[],directory);
+        end
+    end
+
+
+    function onSave(~,~,directory)
+        if S.busy || isempty(fieldnames(S.run))
+            return
+        end
+        if nargin < 3
+            directory = S.source.directory;
+        end
+        S.busy = true;
+        S.lastError = '';
+        S.lastSavedDirectory = '';
+        S.LStatus.Text = tr('Saving results…','正在保存结果…');
+        cleanup = onCleanup(@finishWork); %#ok<NASGU>
+        publish();
+        try
+            figureHandle = figure('Visible','off','Color','white','Position',[100 100 1000 410], ...
+                'Name',S.UIFigure.Name,'NumberTitle','off');
+            closeFigure = onCleanup(@()delete(figureHandle)); %#ok<NASGU>
+            tiles = tiledlayout(figureHandle,1,2,'TileSpacing','compact','Padding','compact');
+            ordinationAxes = nexttile(tiles,1);
+            secondaryAxes = nexttile(tiles,2);
+            drawResults(ordinationAxes,secondaryAxes,S.run);
+            [S.lastSavedDirectory,workbookSaved] = multivariateSave(S.run,S.source,S.baseName, ...
+                S.axisValues,S.seriesNames,S.unit,figureHandle,directory);
+            if workbookSaved
+                S.LStatus.Text = sprintf(tr('Saved to %s','结果已保存至 %s'),S.lastSavedDirectory);
+            else
+                S.LStatus.Text = sprintf(tr('Saved to %s (parameters in CSV).', ...
+                    '结果已保存至 %s，参数表为 CSV。'),S.lastSavedDirectory);
+            end
+            S.LStatus.Tooltip = S.lastSavedDirectory;
+            if isfield(S.ctx,'listbox_acmain') && isgraphics(S.ctx.listbox_acmain) && ...
+                    strcmp(ac_working_directory('get',pwd),directory)
+                ac_refresh_main_list(S.ctx.listbox_acmain,directory);
+            end
+        catch problem
+            S.lastError = problem.identifier;
+            S.LStatus.Text = tr('Saving failed. See the report or choose Save as.', ...
+                '保存失败。请查看报告，或选择另存结果。');
+            S.TReport.Value = splitlines(string([S.run.report,newline,newline,problem.message]));
+        end
+    end
+
+
+    function onClose(~,~)
+        if S.busy
+            S.LStatus.Text = tr('Wait for the current operation or cancel it first.', ...
+                '请等待当前操作结束，或先取消计算。');
+        else
+            delete(S.UIFigure);
+        end
+    end
+
+
+    function report = buildReport(run)
+        ord = run.ordinateResult;
+        linesText = {upper(run.method); sprintf(tr('%d samples · %d variables · %d excluded rows', ...
+            '%d 个样本 · %d 个变量 · 剔除 %d 行'),size(S.dataMatrix,1),size(S.dataMatrix,2),S.source.excludedRows); ...
+            sprintf(tr('Distance %s | z-score %d | ordination correction %s', ...
+                '距离 %s | z-score %d | 排序校正 %s'),run.inputs.metric,run.inputs.standardize,ord.correction); ...
+            sprintf(tr('Source %s','来源 %s'),strjoin(S.source.files,', ')); ...
+            sprintf(tr('Groups %s','各组样本数 %s'),char(strjoin(compose("%s=%d", ...
+                string(run.groupNames(:)),run.groupCounts(:)),', ')))};
+        if strcmp(run.method,'pcoa')
+            linesText{end+1,1} = sprintf(tr('Uncorrected negative eigenvalue sum %.6g | Lingoes shift %.6g', ...
+                '校正前负特征值总和 %.6g | Lingoes 平移量 %.6g'), ...
+                ord.uncorrectedNegativeEigenvalueSum,ord.lingoesShift);
+            linesText{end+1,1} = tr('Axis percentages use the sum of positive eigenvalues.', ...
+                '各轴百分比以正特征值总和为分母。');
+        else
+            result = run.result;
+            if strcmp(run.method,'anosim')
+                linesText{end+1,1} = sprintf('R = %.6g',result.statistic);
+            else
+                linesText{end+1,1} = sprintf('Pseudo-F = %.6g | R^2 = %.6g',result.fStatistic,result.rSquared);
+                linesText{end+1,1} = tr( ...
+                    'Differences in within-group dispersion can contribute to the result.', ...
+                    '组内离散程度的差异也可能影响结果。');
+            end
+            if run.inputs.permutations > 0
+                linesText{end+1,1} = sprintf(tr('Exploratory p = %.6g | %d valid permutations | seed %.0f', ...
+                    '探索性 p = %.6g | 有效置换 %d 次 | 种子 %.0f'), ...
+                    result.pValue,result.validPermutations,result.randomSeed);
+                linesText{end+1,1} = tr('Free shuffles need exchangeable samples. Depth/time autocorrelation can violate this.', ...
+                    '自由置换要求样本可交换。深度或时间序列自相关会破坏这一前提。');
+            else
+                linesText{end+1,1} = tr('Descriptive results only. No permutation p-value was calculated.', ...
+                    '当前为描述性结果，未计算置换 p 值。');
+            end
+        end
+        report = strjoin(linesText,newline);
+    end
+
+
+    function drawResults(ordinationAxes,secondaryAxes,run)
+        ord = run.ordinateResult;
+        coords = ord.coordinates;
+        y = zeros(size(coords,1),1);
+        explainedY = 0;
+        if size(coords,2) > 1
+            y = coords(:,2);
+            explainedY = ord.proportionExplained(2);
+        end
+        cla(ordinationAxes,'reset');
+        if isempty(run.groups)
+            scatter(ordinationAxes,coords(:,1),y,22,[0.16 0.32 0.75],'filled');
+        else
+            keep = find(run.groupCounts > 0);
+            color = lines(numel(keep));
+            hold(ordinationAxes,'on');
+            for k = 1:numel(keep)
+                rows = run.groups == keep(k);
+                scatter(ordinationAxes,coords(rows,1),y(rows),22,color(k,:),'filled', ...
+                    'DisplayName',sprintf('%s (n=%d)',run.groupNames{keep(k)},nnz(rows)));
+            end
+            hold(ordinationAxes,'off');
+            if numel(keep) <= 8
+                legend(ordinationAxes,'show','Location','best','Box','off');
+            end
+        end
+        grid(ordinationAxes,'on');
+        title(ordinationAxes,tr('Principal coordinates','主坐标'));
+        xlabel(ordinationAxes,sprintf('PCo1 (%.1f%%)',ord.proportionExplained(1)));
+        ylabel(ordinationAxes,sprintf('PCo2 (%.1f%%)',explainedY));
+
+        cla(secondaryAxes,'reset');
+        if strcmp(run.method,'pcoa')
+            axesIndex = 1:numel(ord.eigenvalues);
+            yyaxis(secondaryAxes,'left');
+            bar(secondaryAxes,axesIndex,ord.eigenvalues);
+            ylabel(secondaryAxes,tr('Eigenvalue','特征值'));
+            yyaxis(secondaryAxes,'right');
+            plot(secondaryAxes,axesIndex,ord.cumulativeProportion,'-o','LineWidth',1.2);
+            ylim(secondaryAxes,[0 100]);
+            ylabel(secondaryAxes,tr('Cumulative %','累计百分比'));
+            xlabel(secondaryAxes,tr('Axis','主坐标轴'));
+            title(secondaryAxes,tr('Scree plot','碎石图'));
+        elseif run.inputs.permutations == 0
+            bar(secondaryAxes,1:numel(run.groupCounts),run.groupCounts);
+            xlabel(secondaryAxes,tr('Group index','组编号'));
+            ylabel(secondaryAxes,tr('Samples','样本数'));
+            title(secondaryAxes,tr('Group sizes','各组样本数'));
+        else
+            result = run.result;
+            if strcmp(run.method,'anosim')
+                observed = result.statistic;
+                metricLabel = 'ANOSIM R';
+            else
+                observed = result.fStatistic;
+                metricLabel = 'PERMANOVA F';
+            end
+            finite = isfinite(result.nullDistribution);
+            if any(finite)
+                histogram(secondaryAxes,result.nullDistribution(finite),'FaceColor',[0.51 0.63 0.86]);
+            end
+            if isfinite(observed)
+                xline(secondaryAxes,observed,'r-',tr('Observed','观测值'));
+            else
+                text(secondaryAxes,0.06,0.88,tr('Observed F = Inf','观测 F = Inf'),'Units','normalized');
+            end
+            if any(isinf(result.nullDistribution))
+                text(secondaryAxes,0.06,0.98,sprintf(tr('Infinite permutations %d','无穷大的置换统计量 %d'), ...
+                    nnz(isinf(result.nullDistribution))),'Units','normalized','VerticalAlignment','top');
+            end
+            title(secondaryAxes,sprintf(tr('Exploratory p = %.4g','探索性 p = %.4g'),result.pValue));
+            xlabel(secondaryAxes,metricLabel);
+            ylabel(secondaryAxes,tr('Permutations','置换次数'));
+        end
+        grid(secondaryAxes,'on');
+    end
+
+
+    function text = tr(english,zh)
+        text = english;
+        if chinese
+            text = zh;
+        end
+    end
 end
 
 
-function refreshMainList(S)
-workDir = pwd;
-try
-    ac_working_directory('set',workDir);
-catch
+function object = label(parent,row,column,text)
+object = uilabel(parent,'Text',text);
+place(object,row,column);
 end
-try
-    ac_refresh_main_list(S.ctx.listbox_acmain,workDir);
-catch
-    % Best effort: the main list refresh must never break saving.
+
+
+function place(object,row,column)
+object.Layout.Row = row;
+object.Layout.Column = column;
 end
+
+
+function yes = canStandardize(metric)
+yes = any(strcmp(metric,{'euclidean','manhattan'}));
+end
+
+
+function position = windowPosition()
+units = get(groot,'Units');
+restoreUnits = onCleanup(@()set(groot,'Units',units)); %#ok<NASGU>
+set(groot,'Units','pixels');
+screen = get(groot,'ScreenSize');
+sizePixels = min([1120 710],max([400 400],screen(3:4)-[58 96]));
+position = [screen(1:2)+(screen(3:4)-sizePixels)/2,sizePixels];
 end

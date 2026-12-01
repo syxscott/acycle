@@ -1,35 +1,28 @@
 function D = multivariateValidateDistanceMatrix(D,name)
-%MULTIVARIATEVALIDATEDISTANCEMATRIX Check a square finite symmetric matrix.
-%   D = MULTIVARIATEVALIDATEDISTANCEMATRIX(D,NAME) enforces the input
-%   contract shared by PCoA, ANOSIM, and PERMANOVA: a square, finite,
-%   symmetric matrix with a zero diagonal. The diagonal is forced to zero
-%   (self-dissimilarity) and mild asymmetry is averaged out; grossly
-%   asymmetric or non-finite input raises an error.
-
+%MULTIVARIATEVALIDATEDISTANCEMATRIX Validate real, finite dissimilarities.
 if nargin < 2
     name = 'distance matrix';
 end
-D = double(D);
-if isempty(D) || ndims(D) ~= 2 || size(D,1) ~= size(D,2)
-    error('Acycle:Multivariate:MatrixNotSquare', ...
-        'The %s must be square (n-by-n).',name);
+if ~isnumeric(D) || ~isreal(D) || ~ismatrix(D) || size(D,1) ~= size(D,2)
+    error('Acycle:Multivariate:MatrixNotSquare','The %s must be a real square matrix.',name);
 end
 if size(D,1) < 2
-    error('Acycle:Multivariate:TooFewSamples', ...
-        'The %s needs at least 2 samples.',name);
+    error('Acycle:Multivariate:TooFewSamples','The %s needs at least two samples.',name);
 end
-if any(isnan(D(:))) || any(isinf(D(:)))
-    error('Acycle:Multivariate:NonFiniteMatrix', ...
-        'The %s contains NaN or Inf entries.',name);
+D = double(D);
+if any(~isfinite(D),'all')
+    error('Acycle:Multivariate:NonFiniteMatrix','The %s contains NaN or Inf.',name);
 end
-maxAsymmetry = max(abs(D - D'));
-tolerance = 1e-8 + 1e-5 * max(abs(D(:)));
-if maxAsymmetry > tolerance
-    error('Acycle:Multivariate:AsymmetricMatrix', ...
-        ['The %s must be symmetric (max asymmetry %.6g). ', ...
-         'Pass the output of multivariateDistanceMatrix.'], ...
-        name,maxAsymmetry);
+tolerance = 1e-10*max(abs(D),[],'all');
+if any(D < -tolerance,'all')
+    error('Acycle:Multivariate:NegativeDistance','The %s contains negative distances.',name);
 end
-D = (D + D') / 2;
+if any(abs(diag(D)) > tolerance)
+    error('Acycle:Multivariate:NonzeroDiagonal','The %s must have a zero diagonal.',name);
+end
+if max(abs(D-D.'),[],'all') > tolerance
+    error('Acycle:Multivariate:AsymmetricMatrix','The %s must be symmetric.',name);
+end
+D = max(D/2 + D.'/2,0);
 D(1:size(D,1)+1:end) = 0;
 end
